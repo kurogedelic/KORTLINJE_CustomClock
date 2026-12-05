@@ -9,9 +9,11 @@ constexpr int WIDTH = 42;
 constexpr int HEIGHT = 9;
 inline bool rotate180 = true;
 inline bool invertPixels = false;
+inline uint8_t indicatorMask = 0;  // bit n lights Indicator n on every frame
 
 struct Address { uint8_t chip; uint8_t index; };
-enum Indicator : uint8_t { LEFT_TOP, LEFT_MIDDLE, LEFT_BOTTOM, RIGHT_TOP, RIGHT_BOTTOM };
+// Icons as seen in the normal mounting: bells and zZ on the right, AM/PM on the left.
+enum Indicator : uint8_t { BELL_BOTTOM, SNOOZE, BELL_TOP, PM, AM };
 constexpr Address INDICATORS[5] = {
     {1, 127}, {2, 126}, {1, 126}, {0, 127}, {0, 126}};
 

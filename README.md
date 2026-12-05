@@ -2,11 +2,22 @@
 
 Custom firmware and web UI for the IKEA KORTLINJE clock (42×9 LED matrix, three VK1640 drivers) with an ESP32-C3 replacing the original controller.
 
+<img src="docs/img/display/clock-pixel.svg" width="420" alt="Clock face">
+
+<img src="docs/img/modes-light.png" width="200" alt="Modes"> <img src="docs/img/settings-display-light.png" width="200" alt="Display settings"> <img src="docs/img/modes-dark.png" width="200" alt="Modes, dark"> <img src="docs/img/settings-api-light.png" width="200" alt="API settings">
+
+| | | |
+|---|---|---|
+| <img src="docs/img/display/clock-arcade.svg" width="240" alt="arcade font"> | <img src="docs/img/display/calendar.svg" width="240" alt="calendar"> | <img src="docs/img/display/pomodoro.svg" width="240" alt="pomodoro"> |
+| <img src="docs/img/display/sky.svg" width="240" alt="sky"> | <img src="docs/img/display/life.svg" width="240" alt="life"> | <img src="docs/img/display/app1.svg" width="240" alt="script slot"> |
+
+More in the [user manual](docs/MANUAL.md).
+
 The VK1640 wiring and LED routing were checked against [kobebeefg/ikea-clock-lab](https://github.com/kobebeefg/ikea-clock-lab). The display driver in this repository is a separate implementation.
 
 ## Features
 
-Time, date, seconds, calendar, patterns, games, Pomodoro, stopwatch, countdown, tempo, four alarms with snooze and display effects (web UI, MQTT and serial), button calibration and configurable mode shortcuts, live weather from Open-Meteo (no API key; shown in SKY mode and the web UI), local web control (light/dark), optional MQTT over WSS, rollback-aware OTA.
+Time, date, seconds, calendar, patterns, games, Pomodoro, stopwatch, countdown, tempo, four alarms with snooze and display effects (web UI, MQTT and serial), button calibration and configurable mode shortcuts, live weather from Open-Meteo (no API key; shown in SKY mode and the web UI), local web control (light/dark), a script API with four app slots and the alarm/AM/PM icons ([docs/API.md](docs/API.md)), MQTT and webhook (set in the web UI), rollback-aware OTA.
 
 ## Supported boards
 
@@ -31,13 +42,13 @@ Download from Releases and verify with `SHA256SUMS.txt`.
 - `*-merged.bin`: full image, first flash: `esptool.py --chip esp32c3 write_flash 0x0 KORTLINJE_C3-<board>-merged.bin`
 - `*-app.bin`: application only, for OTA or flashing at `0x10000`
 
-Release binaries have MQTT disabled. Provision Wi-Fi and OTA credentials over USB serial (stored in NVS).
+Provision Wi-Fi and OTA credentials over USB serial (stored in NVS). MQTT and the webhook are set in the web UI.
 
 ## Build
 
 Requires Arduino-ESP32 2.0.17, ESP32-C3 4 MB board, USB CDC on boot, and the Adafruit GFX Library (with Adafruit BusIO).
 
-1. Copy `MqttPrivate.h.example` to `MqttPrivate.h` and edit it. It is git-ignored. Leave `MQTT_URI` empty to disable MQTT.
+1. Copy `MqttPrivate.h.example` to `MqttPrivate.h` (git-ignored). Its values are only defaults; the web UI overrides them.
 2. Open `firmware/KORTLINJE_C3/KORTLINJE_C3.ino`, or run `tools/build.sh supermini|xiao` (outputs to `dist/`).
 
 ## Web UI

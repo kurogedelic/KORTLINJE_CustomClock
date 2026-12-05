@@ -23,9 +23,12 @@
 #include "Alarm.h"
 #include "Buzzer.h"
 #include "Climate.h"
+#include "Webhook.h"
 
 uint32_t beepUntil = 0;  // serial `beep` test sound
 enum class PhysicalKey : uint8_t { None, Snooze, Brightness, Mode, Bell, Up, Down, Set, Alarm };
+enum class DisplayMode : uint8_t { Clock, Date, Seconds, Calendar, Life, Snow, Rain, Dither, Snake, Pong, Tempo, Pomodoro, Stopwatch, Countdown, Sky, Calibrate, App1, App2, App3, App4 };
+struct MqttCommand { char name[16]; uint16_t length; char text[400]; };
 
 // Arduino core 2.0.17 otherwise marks an OTA image valid before setup().
 // Leave it pending until Wi-Fi, OTA, HTTP and MQTT have survived a trial boot.
@@ -48,14 +51,10 @@ constexpr uint32_t CLOCK_EFFECT_MS = 600;
 constexpr uint32_t CLOCK_EFFECT_FRAME_MS = 50;
 constexpr uint32_t BUTTON_PRESSED_MV = 2700;
 constexpr uint32_t BUTTON_RELEASED_MV = 2800;
-constexpr char TOPIC_TEXT[] = MQTT_TOPIC_PREFIX "/text";
-constexpr char TOPIC_MODE[] = MQTT_TOPIC_PREFIX "/mode";
-constexpr char TOPIC_FONT[] = MQTT_TOPIC_PREFIX "/font";
-constexpr char TOPIC_EFFECT[] = MQTT_TOPIC_PREFIX "/effect";
-constexpr char TOPIC_PREVIEW[] = MQTT_TOPIC_PREFIX "/preview";
-constexpr char TOPIC_STATUS[] = MQTT_TOPIC_PREFIX "/status";
-constexpr char TOPIC_EVENT[] = MQTT_TOPIC_PREFIX "/event";
-constexpr char TOPIC_ALARM[] = MQTT_TOPIC_PREFIX "/alarm";
+// MQTT settings live in NVS (web UI, serial); MqttPrivate.h gives build-time
+// defaults. Topics hang off the prefix: see docs/API.md.
+String mqttUri, mqttUser, mqttPass, mqttPrefix;
+String mqttTopicStatus, mqttTopicEvent, mqttTopicMode, mqttTopicCmd;
 
 Preferences settings;
 String wifiSsid, wifiPassword, otaPassword, serialLine;
@@ -65,10 +64,18 @@ bool webStarted = false;
 bool otaTrial = false;
 uint32_t otaTrialStarted = 0;
 bool wasConnected = false;
-enum class DisplayMode : uint8_t { Clock, Date, Seconds, Calendar, Life, Snow, Rain, Dither, Snake, Pong, Tempo, Pomodoro, Stopwatch, Countdown, Sky, Calibrate };
 DisplayMode mode = DisplayMode::Clock;
 uint32_t lastConnectAttempt = 0;
 IkeaMatrix::Frame frame;
+// Script API (docs/API.md): four app slots filled by external scripts, an API
+// key, icon override and a short log of button presses.
+IkeaMatrix::Frame appFrames[4];
+String apiKey;
+int8_t iconOverride = -1;  // -1 = automatic, else mask 0-31
+// Events (key, mode, alarm) go to /api/v1/events, MQTT <prefix>/event and the webhook.
+struct Event { uint32_t seq; char type[8]; char value[12]; };
+Event events[16];
+uint32_t eventSeq = 0;
 enum class Stage : uint8_t { Idle, MqttText };
 Stage stage = Stage::Idle;
 int scrollLeft = 0;
@@ -119,9 +126,8 @@ volatile uint32_t mqttErrors = 0;
 volatile uint32_t lastStatusPublish = 0;
 esp_mqtt_client_handle_t mqttClient = nullptr;
 WebServer web(80);
-struct MqttCommand { uint8_t kind; uint16_t length; char text[MqttText::MAX_BYTES + 1]; };
 QueueHandle_t mqttCommands = nullptr;
-void mqttEventAck(const char *event);
+void emitEvent(const char *type, const char *value);
 void setMode(DisplayMode next);
 
 bool timeValid() { return time(nullptr) > 1700000000; }
@@ -241,12 +247,46 @@ const char *modeName() {
     case DisplayMode::Countdown: return "countdown";
     case DisplayMode::Sky: return "sky";
     case DisplayMode::Calibrate: return "calibrate";
+    case DisplayMode::App1: return "app1";
+    case DisplayMode::App2: return "app2";
+    case DisplayMode::App3: return "app3";
+    case DisplayMode::App4: return "app4";
     default: return "clock";
   }
 }
 
+void drawCurrent();
+
+void newApiKey() {
+  char key[33];
+  snprintf(key, sizeof key, "%08lx%08lx%08lx%08lx", (unsigned long)esp_random(),
+           (unsigned long)esp_random(), (unsigned long)esp_random(), (unsigned long)esp_random());
+  apiKey = key;
+  settings.putString("api_key", apiKey);
+}
+
+// Upper bell: an alarm is on. zZ: snoozed. Lower bell: blinks while ringing.
+uint8_t autoIcons() {
+  uint8_t mask = 0;
+  for (uint8_t i = 0; i < Alarm::COUNT; ++i)
+    if (Alarm::store.entries[i].enabled) mask |= 1U << IkeaMatrix::BELL_TOP;
+  if (Alarm::snoozed >= 0) mask |= 1U << IkeaMatrix::SNOOZE;
+  if (Alarm::ringing >= 0 && (millis() / 400) % 2 == 0) mask |= 1U << IkeaMatrix::BELL_BOTTOM;
+  return mask;
+}
+
+void updateIcons() {
+  uint8_t next = iconOverride >= 0 ? uint8_t(iconOverride) : autoIcons();
+  if (next == IkeaMatrix::indicatorMask) return;
+  IkeaMatrix::indicatorMask = next;
+  BasicDisplay::show(frame, brightness);
+}
+
 void drawCurrent() {
-  if (mode == DisplayMode::Calibrate) {
+  if (mode >= DisplayMode::App1) {
+    frame = appFrames[uint8_t(mode) - uint8_t(DisplayMode::App1)];
+    BasicDisplay::show(frame, brightness);
+  } else if (mode == DisplayMode::Calibrate) {
     PixelText::draw(frame, calibrationLabel);
     BasicDisplay::show(frame, brightness);
   } else if (mode == DisplayMode::Life) {
@@ -325,6 +365,7 @@ void rememberMode() {
 }
 
 void setMode(DisplayMode next) {
+  const bool changed = next != mode;
   stage = Stage::Idle;
   clockTransitionActive = false;
   clockPreviewActive = false;
@@ -377,6 +418,11 @@ void setMode(DisplayMode next) {
   }
   drawCurrent();
   rememberMode();
+  if (changed) {
+    emitEvent("mode", modeName());
+    if (mqttConnected && mqttClient)
+      esp_mqtt_client_publish(mqttClient, mqttTopicMode.c_str(), modeName(), 0, 1, 1);
+  }
 }
 
 bool parseMode(const char *name, DisplayMode &result) {
@@ -396,6 +442,10 @@ bool parseMode(const char *name, DisplayMode &result) {
   else if (strcmp(name, "countdown") == 0) result = DisplayMode::Countdown;
   else if (strcmp(name, "sky") == 0) result = DisplayMode::Sky;
   else if (strcmp(name, "calibrate") == 0) result = DisplayMode::Calibrate;
+  else if (strcmp(name, "app1") == 0) result = DisplayMode::App1;
+  else if (strcmp(name, "app2") == 0) result = DisplayMode::App2;
+  else if (strcmp(name, "app3") == 0) result = DisplayMode::App3;
+  else if (strcmp(name, "app4") == 0) result = DisplayMode::App4;
   else return false;
   return true;
 }
@@ -431,7 +481,6 @@ void cycleFont(int direction = 1) {
   clockFont = ClockFaces::Font((uint8_t(clockFont) + (direction > 0 ? 1 : ClockFaces::FONT_COUNT - 1)) % ClockFaces::FONT_COUNT);
   settings.putUChar("font", uint8_t(clockFont));
   setMode(DisplayMode::Clock);
-  mqttEventAck("font");
 }
 
 void cycleEffect() {
@@ -439,7 +488,6 @@ void cycleEffect() {
   settings.putUChar("effect", uint8_t(clockEffect));
   setMode(DisplayMode::Clock);
   previewClockTransition();
-  mqttEventAck("effect");
 }
 
 bool webUnlocked() {
@@ -501,14 +549,12 @@ void nextDisplayMode() {
                      mode == DisplayMode::Snow ? DisplayMode::Rain :
                      mode == DisplayMode::Rain ? DisplayMode::Dither : DisplayMode::Clock;
   setMode(next);
-  mqttEventAck(modeName());
 }
 
 void nextBrightness() {
   brightness = brightness == 7 ? 5 : brightness == 5 ? 3 : brightness == 3 ? 1 : 7;
   settings.putUChar("brightness", brightness);
   BasicDisplay::show(frame, brightness);
-  mqttEventAck("brightness");
 }
 
 // Calibration: show the key as soon as it is pressed; an unrecognised ladder
@@ -544,7 +590,7 @@ void startRinging(int8_t index, bool test) {
   lastAlarmFrame = 0;
   stage = Stage::Idle;
   Buzzer::start(Alarm::store.entries[index].sound);
-  mqttEventAck(test ? "alarm_test" : "alarm_ring");
+  emitEvent("alarm", test ? "test" : "ring");
   Serial.printf("alarm ring %d%s\n", index, test ? " (test)" : "");
 }
 
@@ -553,14 +599,14 @@ void stopRinging(const char *event) {
   Alarm::ringing = -1;
   Alarm::testing = false;
   Buzzer::stop();
-  mqttEventAck(event);
+  emitEvent("alarm", event);
   lastClockMinute = -1;
   drawCurrent();
 }
 
 void stopAlarm() {
   Alarm::snoozed = -1;
-  stopRinging("alarm_stop");
+  stopRinging("stop");
 }
 
 void snoozeAlarm() {
@@ -568,7 +614,7 @@ void snoozeAlarm() {
   if (index < 0 || Alarm::testing) { stopAlarm(); return; }
   Alarm::snoozed = index;
   Alarm::snoozeUntil = time(nullptr) + 60L * Alarm::store.entries[index].snoozeMin;
-  stopRinging("alarm_snooze");
+  stopRinging("snooze");
 }
 
 // Draws the ringing alarm: the current time with the entry's effect.
@@ -642,7 +688,7 @@ bool tickAlarm() {
   uint32_t limit = Alarm::testing ? 10000UL : 60000UL * entry.ringMin;
   if (millis() - Alarm::ringStartedMs >= limit) {
     Alarm::snoozed = -1;
-    stopRinging("alarm_timeout");
+    stopRinging("timeout");
     return false;
   }
   Buzzer::tick();
@@ -721,6 +767,7 @@ String alarmStateJson() {
 
 void buttonAction(PhysicalKey key) {
   if (key == PhysicalKey::None) return;
+  emitEvent("key", keyName(key));
   if (Alarm::ringing >= 0) {
     if (key == PhysicalKey::Snooze) snoozeAlarm();
     else stopAlarm();
@@ -741,11 +788,9 @@ void buttonAction(PhysicalKey key) {
   }
   if (key == PhysicalKey::Set) {
     webUnlockedUntil = millis() + 60000;
-    mqttEventAck("web_unlock");
   }
   const String &assigned = buttonModes[uint8_t(key)];
   if (assigned.length() && selectMode(assigned.c_str())) {
-    mqttEventAck(modeName());
     return;
   }
   if (key == PhysicalKey::Set) return;
@@ -824,13 +869,8 @@ esp_err_t mqttEvent(esp_mqtt_event_handle_t event) {
   switch (event->event_id) {
     case MQTT_EVENT_CONNECTED:
       mqttConnected = true;
-      esp_mqtt_client_subscribe(event->client, TOPIC_TEXT, 1);
-      esp_mqtt_client_subscribe(event->client, TOPIC_MODE, 1);
-      esp_mqtt_client_subscribe(event->client, TOPIC_FONT, 1);
-      esp_mqtt_client_subscribe(event->client, TOPIC_EFFECT, 1);
-      esp_mqtt_client_subscribe(event->client, TOPIC_PREVIEW, 1);
-      esp_mqtt_client_subscribe(event->client, TOPIC_ALARM, 1);
-      if (esp_mqtt_client_publish(event->client, TOPIC_STATUS, "online", 0, 1, 1) >= 0)
+      esp_mqtt_client_subscribe(event->client, (mqttTopicCmd + "#").c_str(), 1);
+      if (esp_mqtt_client_publish(event->client, mqttTopicStatus.c_str(), "online", 0, 1, 1) >= 0)
         lastStatusPublish = millis();
       else
         ++mqttErrors;
@@ -842,38 +882,19 @@ esp_err_t mqttEvent(esp_mqtt_event_handle_t event) {
       ++mqttErrors;
       break;
     case MQTT_EVENT_DATA: {
+      // <prefix>/cmd/<name>; handled in loop() so the display is touched on one task.
       if (!mqttCommands || event->current_data_offset != 0 ||
           event->data_len != event->total_data_len) break;
+      const int prefixLength = mqttTopicCmd.length();
+      const int nameLength = event->topic_len - prefixLength;
       MqttCommand command{};
-      if (topicIs(event, TOPIC_TEXT) && event->data_len > 0 &&
-          event->data_len <= MqttText::MAX_BYTES) {
-        command.kind = 1;
-        command.length = event->data_len;
-        memcpy(command.text, event->data, event->data_len);
-        command.text[event->data_len] = '\0';
-      } else if (topicIs(event, TOPIC_MODE) && event->data_len > 0 &&
-                 event->data_len <= 9) {
-        command.kind = 3;
-        command.length = event->data_len;
-        memcpy(command.text, event->data, event->data_len);
-        command.text[event->data_len] = '\0';
-      } else if ((topicIs(event, TOPIC_FONT) || topicIs(event, TOPIC_EFFECT)) &&
-                 event->data_len > 0 && event->data_len <= 8) {
-        command.kind = topicIs(event, TOPIC_FONT) ? 4 : 5;
-        command.length = event->data_len;
-        memcpy(command.text, event->data, event->data_len);
-        command.text[event->data_len] = '\0';
-      } else if (topicIs(event, TOPIC_PREVIEW) && event->data_len == 5 &&
-                 memcmp(event->data, "clock", 5) == 0) {
-        command.kind = 6;
-      } else if (topicIs(event, TOPIC_ALARM) && event->data_len > 0 &&
-                 event->data_len <= 95) {
-        command.kind = 7;
-        command.length = event->data_len;
-        memcpy(command.text, event->data, event->data_len);
-        command.text[event->data_len] = '\0';
-      }
-      if (command.kind) xQueueOverwrite(mqttCommands, &command);
+      if (!event->topic || nameLength <= 0 || nameLength >= int(sizeof command.name) ||
+          memcmp(event->topic, mqttTopicCmd.c_str(), prefixLength) != 0 ||
+          event->data_len >= int(sizeof command.text)) break;
+      memcpy(command.name, event->topic + prefixLength, nameLength);
+      memcpy(command.text, event->data, event->data_len);
+      command.length = event->data_len;
+      xQueueSend(mqttCommands, &command, 0);
       break;
     }
     default:
@@ -882,15 +903,35 @@ esp_err_t mqttEvent(esp_mqtt_event_handle_t event) {
   return ESP_OK;
 }
 
+void stopMqtt() {
+  if (!mqttClient) return;
+  esp_mqtt_client_stop(mqttClient);
+  esp_mqtt_client_destroy(mqttClient);
+  mqttClient = nullptr;
+  mqttConnected = false;
+}
+
+void loadMqttConfig() {
+  mqttUri = settings.getString("mqtt_uri", MQTT_URI);
+  mqttUser = settings.getString("mqtt_user", MQTT_USERNAME);
+  mqttPass = settings.getString("mqtt_pass", MQTT_PASSWORD);
+  mqttPrefix = settings.getString("mqtt_prefix", MQTT_TOPIC_PREFIX);
+  if (mqttPrefix.isEmpty()) mqttPrefix = "kortlinje";
+  mqttTopicStatus = mqttPrefix + "/status";
+  mqttTopicEvent = mqttPrefix + "/event";
+  mqttTopicMode = mqttPrefix + "/mode";
+  mqttTopicCmd = mqttPrefix + "/cmd/";
+}
+
 void startMqtt() {
-  if (!MQTT_URI[0] || mqttClient || WiFi.status() != WL_CONNECTED || !timeValid()) return;
+  if (mqttUri.isEmpty() || mqttClient || WiFi.status() != WL_CONNECTED || !timeValid()) return;
   esp_mqtt_client_config_t config{};
-  config.uri = MQTT_URI;
-  config.username = MQTT_USERNAME;
-  config.password = MQTT_PASSWORD;
+  config.uri = mqttUri.c_str();
+  config.username = mqttUser.c_str();
+  config.password = mqttPass.c_str();
   config.client_id = MQTT_CLIENT_ID;
   config.crt_bundle_attach = esp_crt_bundle_attach;
-  config.lwt_topic = TOPIC_STATUS;
+  config.lwt_topic = mqttTopicStatus.c_str();
   config.lwt_msg = "offline";
   config.lwt_qos = 1;
   config.lwt_retain = 1;
@@ -899,7 +940,7 @@ void startMqtt() {
   config.event_handle = mqttEvent;
   mqttClient = esp_mqtt_client_init(&config);
   if (mqttClient && esp_mqtt_client_start(mqttClient) == ESP_OK) {
-    Serial.println("MQTT WSS started");
+    Serial.println("MQTT started");
   } else {
     if (mqttClient) esp_mqtt_client_destroy(mqttClient);
     mqttClient = nullptr;
@@ -907,9 +948,17 @@ void startMqtt() {
   }
 }
 
-void mqttEventAck(const char *event) {
+void emitEvent(const char *type, const char *value) {
+  Event &e = events[eventSeq % 16];
+  e.seq = ++eventSeq;
+  strlcpy(e.type, type, sizeof e.type);
+  strlcpy(e.value, value, sizeof e.value);
+  char json[96];
+  snprintf(json, sizeof json, "{\"seq\":%lu,\"type\":\"%s\",\"value\":\"%s\"}",
+           (unsigned long)e.seq, e.type, e.value);
   if (mqttConnected && mqttClient)
-    esp_mqtt_client_publish(mqttClient, TOPIC_EVENT, event, 0, 1, 0);
+    esp_mqtt_client_publish(mqttClient, mqttTopicEvent.c_str(), json, 0, 1, 0);
+  Webhook::post(json);
 }
 
 String webSettingsJson() {
@@ -950,6 +999,32 @@ String webSettingsJson() {
             "\",\"weather_lon\":\"" + weatherLon +
             "\",\"token\":\"" + webToken + "\"}";
   return result;
+}
+
+String jsonEscape(const String &value) {
+  String out;
+  for (size_t i = 0; i < value.length(); ++i) {
+    const char c = value[i];
+    if (c == '"' || c == '\\') out += '\\';
+    if (uint8_t(c) >= 0x20) out += c;
+  }
+  return out;
+}
+
+// MQTT and webhook settings, for a paired browser only. The password is never sent back.
+String integrationsJson() {
+  String result = "{\"mqtt\":{\"uri\":\"" + jsonEscape(mqttUri) + "\",\"user\":\"" + jsonEscape(mqttUser) +
+                  "\",\"prefix\":\"" + jsonEscape(mqttPrefix) + "\",\"pass_set\":" +
+                  (mqttPass.isEmpty() ? "false" : "true") + ",\"connected\":" +
+                  (mqttConnected ? "true" : "false") + ",\"errors\":" + String(mqttErrors) +
+                  "},\"webhook\":{\"url\":\"" + jsonEscape(Webhook::url) + "\",\"sent\":" +
+                  String(Webhook::sent) + ",\"failed\":" + String(Webhook::failed) +
+                  ",\"last_status\":" + String(Webhook::lastStatus) + "}}";
+  return result;
+}
+
+bool validUrl(const String &url, const char *a, const char *b) {
+  return url.isEmpty() || ((url.startsWith(a) || url.startsWith(b)) && url.length() <= 160 && url.indexOf(' ') < 0);
 }
 
 String weatherJson() {
@@ -1063,15 +1138,25 @@ String addPairKey() {
 bool permitWebChange() {
   if (keyPaired(web.arg("key"))) return true;
   if (!webUnlocked() || web.arg("token") != webToken) {
-    web.send(423, "application/json", "{\"error\":\"背面のSETボタンを押してください\"}");
+    web.send(423, "application/json", "{\"error\":\"press SET on the clock\"}");
     return false;
   }
   return true;
 }
 
+// Scripts authenticate with the API key (header X-Api-Key or arg apikey);
+// a paired browser may use its pairing key instead.
+bool permitApi() {
+  String given = web.header("X-Api-Key");
+  if (given.isEmpty()) given = web.arg("apikey");
+  if ((given.length() == 32 && given == apiKey) || keyPaired(web.arg("key"))) return true;
+  web.send(401, "application/json", "{\"error\":\"api key\"}");
+  return false;
+}
+
 bool permitWebPreview() {
   if (webToken.isEmpty() || web.arg("token") != webToken) {
-    web.send(403, "application/json", "{\"error\":\"ページを再読み込みしてください\"}");
+    web.send(403, "application/json", "{\"error\":\"reload the page\"}");
     return false;
   }
   return true;
@@ -1288,10 +1373,6 @@ void startWebStatus() {
     }
     web.send(200, "application/json", alarmStateJson());
   });
-  web.on("/api/weather", HTTP_GET, []() {
-    web.sendHeader("Cache-Control", "no-store");
-    web.send(200, "application/json", weatherJson());
-  });
   web.on("/api/weather-refresh", HTTP_POST, []() {
     if (!permitWebPreview()) return;
     requestWeather();
@@ -1334,10 +1415,105 @@ void startWebStatus() {
     web.sendHeader("Cache-Control", "no-store");
     web.send(200, "application/json", result);
   });
+  web.on("/api/integrations", HTTP_GET, []() {
+    if (!keyPaired(web.arg("key"))) { web.send(423, "application/json", "{\"error\":\"pair first\"}"); return; }
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(200, "application/json", integrationsJson());
+  });
+  web.on("/api/integrations", HTTP_POST, []() {
+    if (!keyPaired(web.arg("key"))) { web.send(423, "application/json", "{\"error\":\"pair first\"}"); return; }
+    if (web.hasArg("webhook")) {
+      const String url = web.arg("webhook");
+      if (!validUrl(url, "http://", "https://")) { web.send(400, "application/json", "{\"error\":\"webhook url\"}"); return; }
+      strlcpy(Webhook::url, url.c_str(), sizeof Webhook::url);
+      settings.putString("webhook", url);
+    }
+    if (web.hasArg("mqtt_uri")) {
+      const String uri = web.arg("mqtt_uri");
+      if (!validUrl(uri, "mqtt", "ws")) { web.send(400, "application/json", "{\"error\":\"mqtt uri\"}"); return; }
+      settings.putString("mqtt_uri", uri);
+      settings.putString("mqtt_user", web.arg("mqtt_user"));
+      if (web.arg("mqtt_pass").length()) settings.putString("mqtt_pass", web.arg("mqtt_pass"));
+      if (web.arg("mqtt_clear_pass") == "1") settings.putString("mqtt_pass", "");
+      String prefix = web.arg("mqtt_prefix");
+      prefix.trim();
+      while (prefix.endsWith("/")) prefix.remove(prefix.length() - 1);
+      settings.putString("mqtt_prefix", prefix);
+      stopMqtt();
+      loadMqttConfig();
+    }
+    web.send(200, "application/json", integrationsJson());
+  });
+  web.on("/api/v1/test-event", HTTP_POST, []() {
+    if (!permitApi()) return;
+    emitEvent("test", "ping");
+    web.send(200, "application/json", "{\"ok\":true}");
+  });
+  web.on("/api/key", HTTP_GET, []() {
+    if (!keyPaired(web.arg("key"))) { web.send(423, "application/json", "{\"error\":\"pair first\"}"); return; }
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(200, "application/json", "{\"api_key\":\"" + apiKey + "\"}");
+  });
+  web.on("/api/key", HTTP_POST, []() {
+    if (!keyPaired(web.arg("key"))) { web.send(423, "application/json", "{\"error\":\"pair first\"}"); return; }
+    newApiKey();
+    web.send(200, "application/json", "{\"api_key\":\"" + apiKey + "\"}");
+  });
+  web.on("/api/v1/slot", HTTP_POST, []() {
+    if (!permitApi()) return;
+    const String content = web.hasArg("bits") ? web.arg("bits") : web.arg("text");
+    if (!setSlot(web.arg("slot").toInt(), content, web.arg("show") == "1")) {
+      web.send(400, "application/json", "{\"error\":\"slot 1-4 with bits or text\"}");
+      return;
+    }
+    web.send(200, "application/json", "{\"ok\":true}");
+  });
+  web.on("/api/v1/text", HTTP_POST, []() {
+    if (!permitApi()) return;
+    const String text = web.arg("text");
+    if (text.isEmpty() || text.length() > MqttText::MAX_BYTES) {
+      web.send(400, "application/json", "{\"error\":\"text\"}");
+      return;
+    }
+    startMqttText(text.c_str(), text.length());
+    web.send(200, "application/json", "{\"ok\":true}");
+  });
+  web.on("/api/v1/icons", HTTP_POST, []() {
+    if (!permitApi()) return;
+    String spec = web.arg("auto") == "1" ? String("auto") : web.hasArg("mask") ? web.arg("mask") : web.arg("on");
+    if (spec.isEmpty() && web.hasArg("on")) spec = "none";
+    if (!setIcons(spec)) {
+      web.send(400, "application/json", "{\"error\":\"auto, mask or on\"}");
+      return;
+    }
+    web.send(200, "application/json", "{\"icons\":" + String(IkeaMatrix::indicatorMask) + "}");
+  });
+  web.on("/api/v1/mode", HTTP_POST, []() {
+    if (!permitApi()) return;
+    if (!selectMode(web.arg("mode").c_str())) { web.send(400, "application/json", "{\"error\":\"mode\"}"); return; }
+    web.send(200, "application/json", "{\"mode\":\"" + String(modeName()) + "\"}");
+  });
+  web.on("/api/v1/events", HTTP_GET, []() {
+    if (!permitApi()) return;
+    const uint32_t since = uint32_t(web.arg("since").toInt());
+    String result = "{\"seq\":" + String(eventSeq) + ",\"mode\":\"" + modeName() + "\",\"events\":[";
+    bool first = true;
+    const uint32_t start = eventSeq > 16 ? eventSeq - 16 : 0;
+    for (uint32_t n = start; n < eventSeq; ++n) {
+      const Event &e = events[n % 16];
+      if (e.seq <= since) continue;
+      if (!first) result += ',';
+      first = false;
+      result += "{\"seq\":" + String(e.seq) + ",\"type\":\"" + e.type + "\",\"value\":\"" + e.value + "\"}";
+    }
+    result += "]}";
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(200, "application/json", result);
+  });
   web.on("/api/mode", HTTP_POST, []() {
     if (!permitWebPreview()) return;
     if (!selectMode(web.arg("mode").c_str())) {
-      web.send(400, "application/json", "{\"error\":\"表示モードが正しくありません\"}");
+      web.send(400, "application/json", "{\"error\":\"mode\"}");
       return;
     }
     web.send(200, "application/json", "{\"ok\":true}");
@@ -1347,7 +1523,7 @@ void startWebStatus() {
     String action = web.arg("action");
     if (action != "up" && action != "down" && action != "left" &&
         action != "right" && action != "restart" && action != "paddle") {
-      web.send(400, "application/json", "{\"error\":\"操作が正しくありません\"}");
+      web.send(400, "application/json", "{\"error\":\"action\"}");
       return;
     }
     if (mode == DisplayMode::Snake && action != "paddle") Games::Snake::control(action);
@@ -1355,14 +1531,14 @@ void startWebStatus() {
       if (action == "paddle") {
         String value = web.arg("value");
         if (value.length() != 1 || value[0] < '0' || value[0] > '6') {
-          web.send(400, "application/json", "{\"error\":\"パドル位置が正しくありません\"}");
+          web.send(400, "application/json", "{\"error\":\"paddle 0-6\"}");
           return;
         }
         Games::Pong::setPaddle(uint8_t(value[0] - '0'));
       } else Games::Pong::control(action);
     }
     else {
-      web.send(409, "application/json", "{\"error\":\"ゲームを選択してください\"}");
+      web.send(409, "application/json", "{\"error\":\"select a game\"}");
       return;
     }
     drawCurrent();
@@ -1410,85 +1586,36 @@ void startWebStatus() {
       if (action == "set") ok = Apps::Sky::parse(web.arg("condition"));
       else ok = false;
     } else {
-      web.send(409, "application/json", "{\"error\":\"アプリを選んでください\"}");
+      web.send(409, "application/json", "{\"error\":\"select an app\"}");
       return;
     }
     if (!ok) {
-      web.send(400, "application/json", "{\"error\":\"操作が正しくありません\"}");
+      web.send(400, "application/json", "{\"error\":\"action\"}");
       return;
     }
     drawCurrent();
-    web.send(200, "application/json", "{\"ok\":true}");
-  });
-  web.on("/api/style-preview", HTTP_POST, []() {
-    if (!permitWebPreview()) return;
-    ClockFaces::Font font;
-    ClockFaces::Effect effect;
-    String chosenBrightness = web.arg("brightness"), chosenInvert = web.arg("invert");
-    if (!ClockFaces::parseFont(web.arg("font").c_str(), font) ||
-        !ClockFaces::parseEffect(web.arg("effect").c_str(), effect) ||
-        chosenBrightness.length() != 1 || chosenBrightness[0] < '0' ||
-        chosenBrightness[0] > '7' ||
-        (chosenInvert != "0" && chosenInvert != "1")) {
-      web.send(400, "application/json", "{\"error\":\"プレビュー値が正しくありません\"}");
-      return;
-    }
-    clockFont = font;
-    clockEffect = effect;
-    brightness = uint8_t(chosenBrightness[0] - '0');
-    IkeaMatrix::invertPixels = chosenInvert == "1";
-    drawCurrent();
-    web.send(200, "application/json", "{\"ok\":true}");
-  });
-  web.on("/api/settings", HTTP_POST, []() {
-    if (!permitWebChange()) return;
-    String chosenMode = web.arg("mode"), chosenFont = web.arg("font");
-    String chosenEffect = web.arg("effect"), chosenBrightness = web.arg("brightness");
-    String chosenInvert = web.arg("invert");
-    ClockFaces::Font nextFont;
-    ClockFaces::Effect nextEffect;
-    bool modeOK = chosenMode == "clock" || chosenMode == "date" ||
-                  chosenMode == "seconds" || chosenMode == "calendar" ||
-                  chosenMode == "life" || chosenMode == "snow" ||
-                  chosenMode == "rain" || chosenMode == "dither";
-    bool brightnessOK = chosenBrightness.length() == 1 &&
-                        chosenBrightness[0] >= '0' && chosenBrightness[0] <= '7';
-    if (!modeOK || !ClockFaces::parseFont(chosenFont.c_str(), nextFont) ||
-        !ClockFaces::parseEffect(chosenEffect.c_str(), nextEffect) || !brightnessOK ||
-        (chosenInvert != "0" && chosenInvert != "1")) {
-      web.send(400, "application/json", "{\"error\":\"設定値が正しくありません\"}");
-      return;
-    }
-    clockFont = nextFont;
-    clockEffect = nextEffect;
-    brightness = uint8_t(chosenBrightness[0] - '0');
-    IkeaMatrix::invertPixels = chosenInvert == "1";
-    settings.putUChar("font", uint8_t(clockFont));
-    settings.putUChar("effect", uint8_t(clockEffect));
-    settings.putUChar("brightness", brightness);
-    settings.putBool("invert", IkeaMatrix::invertPixels);
-    settings.putString("mode", chosenMode);
-    selectMode(chosenMode.c_str());
     web.send(200, "application/json", "{\"ok\":true}");
   });
   web.on("/api/preview", HTTP_POST, []() {
     if (web.arg("token") != webToken || webToken.isEmpty()) {
-      web.send(403, "application/json", "{\"error\":\"ページを再読み込みしてください\"}");
+      web.send(403, "application/json", "{\"error\":\"reload the page\"}");
       return;
     }
     ClockFaces::Font font;
     ClockFaces::Effect effect;
     if (!ClockFaces::parseFont(web.arg("font").c_str(), font) ||
         !ClockFaces::parseEffect(web.arg("effect").c_str(), effect)) {
-      web.send(400, "application/json", "{\"error\":\"演出の指定が正しくありません\"}");
+      web.send(400, "application/json", "{\"error\":\"font or effect\"}");
       return;
     }
     if (!previewClockTransition(font, effect)) {
-      web.send(409, "application/json", "{\"error\":\"時計がほかの表示を再生中です\"}");
+      web.send(409, "application/json", "{\"error\":\"busy\"}");
       return;
     }
     web.send(200, "application/json", "{\"ok\":true}");
   });
+  const char *apiHeaders[] = {"X-Api-Key"};
+  web.collectHeaders(apiHeaders, 1);
   web.begin();
   webStarted = true;
 }
@@ -1497,7 +1624,7 @@ void checkTrialBoot() {
   if (!otaTrial) return;
   const uint32_t elapsed = millis() - otaTrialStarted;
   if (elapsed >= 10000 && WiFi.status() == WL_CONNECTED && otaStarted &&
-      webStarted && (!MQTT_URI[0] || mqttConnected)) {
+      webStarted && (mqttUri.isEmpty() || mqttConnected)) {
     esp_err_t result = esp_ota_mark_app_valid_cancel_rollback();
     if (result == ESP_OK) {
       otaTrial = false;
@@ -1515,7 +1642,6 @@ void checkTrialBoot() {
 
 void startMqttText(const char *text, size_t length) {
   if (!MqttText::prepare(text, length)) {
-    mqttEventAck("unsupported_text");
     return;
   }
   clockTransitionActive = false;
@@ -1524,7 +1650,6 @@ void startMqttText(const char *text, size_t length) {
   lastAnimation = millis();
   MqttText::draw(frame, scrollLeft);
   BasicDisplay::show(frame, brightness);
-  mqttEventAck("text");
 }
 
 void pollButtons() {
@@ -1708,6 +1833,43 @@ void command(const String &line) {
     return;
   }
   if (line == "status") { printStatus(); return; }
+  if (line.startsWith("webhook")) {  // webhook [URL]; no URL turns it off
+    String url = line.substring(7);
+    url.trim();
+    if (!validUrl(url, "http://", "https://")) { Serial.println("webhook: http(s) URL"); return; }
+    strlcpy(Webhook::url, url.c_str(), sizeof Webhook::url);
+    settings.putString("webhook", url);
+    Serial.println(integrationsJson());
+    return;
+  }
+  if (line.startsWith("mqtt")) {  // mqtt URI<TAB>USER<TAB>PASS<TAB>PREFIX; "mqtt" alone prints
+    if (line.length() > 5) {
+      String parts[4];
+      int from = 5;
+      for (int i = 0; i < 4; ++i) {
+        int tab = line.indexOf('\t', from);
+        parts[i] = tab < 0 ? line.substring(from) : line.substring(from, tab);
+        from = tab < 0 ? line.length() : tab + 1;
+      }
+      if (!validUrl(parts[0], "mqtt", "ws")) { Serial.println("mqtt: mqtt(s):// or ws(s):// URI"); return; }
+      settings.putString("mqtt_uri", parts[0]);
+      settings.putString("mqtt_user", parts[1]);
+      settings.putString("mqtt_pass", parts[2]);
+      settings.putString("mqtt_prefix", parts[3]);
+      stopMqtt();
+      loadMqttConfig();
+    }
+    Serial.println(integrationsJson());
+    return;
+  }
+  if (line == "apikey") { Serial.println("apikey " + apiKey); return; }
+  if (line.startsWith("icons ")) {  // icons 0-31 | auto (bit 0 lower bell, 1 zZ, 2 upper bell, 3 PM, 4 AM)
+    String arg = line.substring(6);
+    iconOverride = arg == "auto" ? -1 : int8_t(arg.toInt() & 31);
+    updateIcons();
+    Serial.printf("icons=%s\n", arg == "auto" ? "auto" : String(iconOverride).c_str());
+    return;
+  }
   if (line == "wifi-scan") { scanConfiguredWifi(); return; }
   if (line == "buttons") { printButtons(); return; }
   if (line == "climate") {
@@ -1781,6 +1943,16 @@ void setup() {
   wifiSsid = settings.getString("wifi_ssid", "");
   wifiPassword = settings.getString("wifi_pass", "");
   otaPassword = settings.getString("ota_key", "");
+  loadMqttConfig();
+  strlcpy(Webhook::url, settings.getString("webhook", "").c_str(), sizeof Webhook::url);
+  Webhook::begin();
+  apiKey = settings.getString("api_key", "");
+  if (apiKey.length() != 32) newApiKey();
+  for (uint8_t i = 0; i < 4; ++i) {
+    char label[6];
+    snprintf(label, sizeof label, "APP%u", i + 1);
+    PixelText::draw(appFrames[i], label);
+  }
   weatherLat = settings.getString("weather_lat", "");
   weatherLon = settings.getString("weather_lon", "");
   loadAlarms();
@@ -1809,7 +1981,7 @@ void setup() {
   analogSetPinAttenuation(TOP_BUTTON_PIN, ADC_11db);
   randomSeed(esp_random());
   IkeaMatrix::rotate180 = true;
-  mqttCommands = xQueueCreate(1, sizeof(MqttCommand));
+  mqttCommands = xQueueCreate(4, sizeof(MqttCommand));
   BasicDisplay::begin();
   Climate::begin();
   savedModeName = savedMode;
@@ -1820,7 +1992,65 @@ void setup() {
   connectWifi();
 }
 
+// Shared by HTTP and MQTT. Content is 378 chars of 0/1 (42x9, row by row) or
+// up to 12 characters of text.
+bool setSlot(int slot, const String &content, bool show) {
+  if (slot < 1 || slot > 4 || content.isEmpty()) return false;
+  const int count = IkeaMatrix::WIDTH * IkeaMatrix::HEIGHT;
+  bool bits = int(content.length()) == count;
+  for (int i = 0; bits && i < count; ++i) bits = content[i] == '0' || content[i] == '1';
+  IkeaMatrix::Frame next;
+  if (bits) {
+    for (int i = 0; i < count; ++i)
+      if (content[i] == '1') next.drawPixel(i % IkeaMatrix::WIDTH, i / IkeaMatrix::WIDTH);
+  } else {
+    PixelText::draw(next, content.substring(0, 12).c_str());
+  }
+  appFrames[slot - 1] = next;
+  const DisplayMode target = DisplayMode(uint8_t(DisplayMode::App1) + slot - 1);
+  if (show && mode != target) setMode(target);
+  else if (mode == target && stage == Stage::Idle && Alarm::ringing < 0) drawCurrent();
+  return true;
+}
+
+// "auto", a mask 0-31, or names: bell_top,snooze,bell_bottom,am,pm ("none" = all off).
+bool setIcons(const String &spec) {
+  if (spec == "auto") iconOverride = -1;
+  else if (spec.length() && isDigit(spec[0])) iconOverride = int8_t(spec.toInt() & 31);
+  else {
+    static const char *names[5] = {"bell_bottom", "snooze", "bell_top", "pm", "am"};
+    const String list = "," + spec + ",";
+    uint8_t mask = 0;
+    for (uint8_t i = 0; i < 5; ++i)
+      if (list.indexOf("," + String(names[i]) + ",") >= 0) mask |= 1U << i;
+    if (!mask && spec != "none") return false;
+    iconOverride = int8_t(mask);
+  }
+  updateIcons();
+  return true;
+}
+
+void runMqttCommand(const MqttCommand &command) {
+  const String name = command.name;
+  const String value = String(command.text).substring(0, command.length);
+  bool ok = true;
+  if (name == "mode") ok = selectMode(value.c_str());
+  else if (name == "text") startMqttText(command.text, command.length);
+  else if (name.startsWith("slot/")) ok = setSlot(name.substring(5).toInt(), value, false);
+  else if (name == "icons") ok = setIcons(value);
+  else if (name == "font") ok = selectFont(value.c_str());
+  else if (name == "effect") ok = selectEffect(value.c_str());
+  else if (name == "brightness" && value.length() == 1 && value[0] >= '0' && value[0] <= '7') {
+    brightness = uint8_t(value[0] - '0');
+    settings.putUChar("brightness", brightness);
+    BasicDisplay::show(frame, brightness);
+  } else if (name == "alarm") ok = !alarmCommand(value).startsWith("error");
+  else ok = false;
+  if (!ok) Serial.printf("mqtt: rejected %s\n", command.name);
+}
+
 void loop() {
+  updateIcons();
   while (Serial.available()) {
     char ch = char(Serial.read());
     if (ch == '\r') continue;
@@ -1858,7 +2088,7 @@ void loop() {
   if (connected && !mqttClient) startMqtt();
   if (connected && mqttConnected && mqttClient &&
       millis() - lastStatusPublish >= 30000) {
-    if (esp_mqtt_client_publish(mqttClient, TOPIC_STATUS, "online", 0, 1, 1) >= 0)
+    if (esp_mqtt_client_publish(mqttClient, mqttTopicStatus.c_str(), "online", 0, 1, 1) >= 0)
       lastStatusPublish = millis();
     else
       ++mqttErrors;
@@ -1866,26 +2096,8 @@ void loop() {
   checkTrialBoot();
   pollWeather(connected && timeValid());
   MqttCommand mqttCommand{};
-  if (mqttCommands && xQueueReceive(mqttCommands, &mqttCommand, 0) == pdTRUE) {
-    if (mqttCommand.kind == 1) startMqttText(mqttCommand.text, mqttCommand.length);
-    else if (mqttCommand.kind == 3) {
-      mqttEventAck(selectMode(mqttCommand.text) ? "mode" : "unsupported_mode");
-    }
-    else if (mqttCommand.kind == 4) {
-      mqttEventAck(selectFont(mqttCommand.text) ? "font" : "unsupported_font");
-    }
-    else if (mqttCommand.kind == 5) {
-      mqttEventAck(selectEffect(mqttCommand.text) ? "effect" : "unsupported_effect");
-    }
-    else if (mqttCommand.kind == 6) {
-      previewClockTransition();
-      mqttEventAck("preview");
-    }
-    else if (mqttCommand.kind == 7) {
-      String reply = alarmCommand(mqttCommand.text);
-      mqttEventAck(reply.startsWith("error") ? "alarm_error" : "alarm");
-    }
-  }
+  if (mqttCommands && xQueueReceive(mqttCommands, &mqttCommand, 0) == pdTRUE)
+    runMqttCommand(mqttCommand);
   Climate::tick();
   if (beepUntil) {
     Buzzer::tick();

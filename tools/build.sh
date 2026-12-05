@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Usage: tools/build.sh supermini|xiao  -> dist/KORTLINJE_C3-<board>-{app,merged}.bin
-# Builds from a temp copy using MqttPrivate.h.example (MQTT disabled).
+# Builds from a temp copy using MqttPrivate.h.example (no default broker).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 board="${1:?supermini|xiao}"
 case "$board" in
   supermini) fqbn="esp32:esp32:esp32c3:CDCOnBoot=cdc"; flag="KORTLINJE_BOARD_SUPERMINI" ;;
-  xiao)      fqbn="esp32:esp32:XIAO_ESP32C3:CDCOnBoot=cdc"; flag="KORTLINJE_BOARD_XIAO_C3" ;;
+  xiao)      fqbn="esp32:esp32:XIAO_ESP32C3"; flag="KORTLINJE_BOARD_XIAO_C3" ;;  # XIAO: CDCOnBoot=default is enabled
   *) echo "unknown board" >&2; exit 1 ;;
 esac
 work="$(mktemp -d)"; [ -n "${KEEP:-}" ] || trap 'rm -rf "$work"' EXIT

@@ -68,6 +68,8 @@ inline void show(const IkeaMatrix::Frame &frame, uint8_t brightness) {
       }
     }
   }
+  for (uint8_t i = 0; i < 5; ++i)
+    if (IkeaMatrix::indicatorMask & (1U << i)) output.setIndicator(IkeaMatrix::Indicator(i));
 
   broadcast(0x40);
   beginTransfer();

@@ -8,3 +8,6 @@ build/
 work/
 __pycache__/
 dist/
+memos/
+wiki/
+.playwright-mcp/

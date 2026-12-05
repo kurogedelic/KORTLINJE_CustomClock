@@ -1,6 +1,7 @@
 #pragma once
-// Copy to MqttPrivate.h and edit before building. Never commit MqttPrivate.h.
-// Leave MQTT_URI empty to disable MQTT.
+// Copy to MqttPrivate.h before building. Never commit MqttPrivate.h.
+// Build-time defaults only: the web UI (Settings > API) and the serial `mqtt`
+// command override them. Leave MQTT_URI empty for no default broker.
 inline constexpr char MQTT_URI[] = "";  // e.g. "wss://mqtt.example.com:443/"
 inline constexpr char MQTT_USERNAME[] = "";
 inline constexpr char MQTT_PASSWORD[] = "";
