@@ -153,12 +153,18 @@ inline bool parse(const String &value) {
   else return false;
   return true;
 }
+// Optional live reading such as "12C"; empty when no forecast is available.
+inline char reading[6] = "";
 inline void step() { ++phase; }
 inline void draw(IkeaMatrix::Frame &frame) {
   if (phase % 65 < 15) {
     PixelText::draw(frame, condition == Condition::Sun ? "SUN" :
                            condition == Condition::Cloud ? "CLOUD" :
                            condition == Condition::Rain ? "RAIN" : "SNOW");
+    return;
+  }
+  if (reading[0] && phase % 65 < 30) {
+    PixelText::draw(frame, reading);
     return;
   }
   frame.clear();

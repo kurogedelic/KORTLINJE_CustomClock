@@ -19,6 +19,12 @@
 #include "Patterns.h"
 #include "PressStart2PClock.h"
 #include "WebUi.h"
+#include "Weather.h"
+#include "Alarm.h"
+#include "Buzzer.h"
+#include "Climate.h"
+
+uint32_t beepUntil = 0;  // serial `beep` test sound
 enum class PhysicalKey : uint8_t { None, Snooze, Brightness, Mode, Bell, Up, Down, Set, Alarm };
 
 // Arduino core 2.0.17 otherwise marks an OTA image valid before setup().
@@ -49,6 +55,7 @@ constexpr char TOPIC_EFFECT[] = MQTT_TOPIC_PREFIX "/effect";
 constexpr char TOPIC_PREVIEW[] = MQTT_TOPIC_PREFIX "/preview";
 constexpr char TOPIC_STATUS[] = MQTT_TOPIC_PREFIX "/status";
 constexpr char TOPIC_EVENT[] = MQTT_TOPIC_PREFIX "/event";
+constexpr char TOPIC_ALARM[] = MQTT_TOPIC_PREFIX "/alarm";
 
 Preferences settings;
 String wifiSsid, wifiPassword, otaPassword, serialLine;
@@ -74,7 +81,19 @@ uint32_t lastBackMv = 0, lastTopMv = 0, backPressedMv = 0, topPressedMv = 0;
 uint32_t backPressCount = 0, topPressCount = 0;
 PhysicalKey activeBackKey = PhysicalKey::None, activeTopKey = PhysicalKey::None;
 char calibrationLabel[6] = "PRESS";
+uint32_t calibrationMv = 0;
 String buttonModes[9];
+uint32_t nextWeatherFetch = 0;
+long alarmLastMinute = -1;
+String pairKeys;              // comma-separated 32-hex keys of paired browsers (max 4)
+String pairNonce;             // nonce of the browser waiting for approval
+uint32_t pairPromptUntil = 0, pairApprovedUntil = 0, pairOkUntil = 0;
+bool pairShown = false;
+String savedModeName;
+bool pairPromptActive() { return pairPromptUntil && int32_t(pairPromptUntil - millis()) > 0; }
+uint32_t lastAlarmFrame = 0;
+const uint32_t WEATHER_INTERVAL_MS = 15UL * 60UL * 1000UL;
+const uint32_t WEATHER_RETRY_MS = 2UL * 60UL * 1000UL;
 uint32_t webUnlockedUntil = 0;
 String webToken;
 uint32_t lastAnimation = 0, lastLife = 0, lastButtonSample = 0;
@@ -289,6 +308,22 @@ void drawCurrent() {
   }
 }
 
+bool restorableMode(DisplayMode m) {
+  return m == DisplayMode::Clock || m == DisplayMode::Date || m == DisplayMode::Seconds ||
+         m == DisplayMode::Calendar || m == DisplayMode::Life || m == DisplayMode::Snow ||
+         m == DisplayMode::Rain || m == DisplayMode::Dither || m == DisplayMode::Sky;
+}
+
+// The clock remembers the last display mode however it was chosen; apps and
+// games come back as the clock after a restart.
+void rememberMode() {
+  if (!restorableMode(mode)) return;
+  String name = modeName();
+  if (name == savedModeName) return;
+  savedModeName = name;
+  settings.putString("mode", name);
+}
+
 void setMode(DisplayMode next) {
   stage = Stage::Idle;
   clockTransitionActive = false;
@@ -296,6 +331,7 @@ void setMode(DisplayMode next) {
   mode = next;
   if (next == DisplayMode::Calibrate) {
     memcpy(calibrationLabel, "PRESS", sizeof calibrationLabel);
+    calibrationMv = 0;
   } else if (next == DisplayMode::Life) {
     Patterns::seedLife();
     lifeGeneration = 0;
@@ -328,7 +364,9 @@ void setMode(DisplayMode next) {
     Apps::Countdown::reset();
     lastAppFrame = millis();
   } else if (next == DisplayMode::Sky) {
-    Apps::Sky::set(Apps::Sky::Condition::Sun);
+    Weather::Data current = Weather::snapshot();
+    if (!current.valid || !Apps::Sky::parse(Weather::condition(current.code)))
+      Apps::Sky::set(Apps::Sky::Condition::Sun);
     lastAppFrame = millis();
   } else if (next == DisplayMode::Clock) {
     lastClockMinute = -1;
@@ -338,6 +376,7 @@ void setMode(DisplayMode next) {
     lastDateDay = -1;
   }
   drawCurrent();
+  rememberMode();
 }
 
 bool parseMode(const char *name, DisplayMode &result) {
@@ -389,7 +428,7 @@ bool selectEffect(const char *name) {
 }
 
 void cycleFont(int direction = 1) {
-  clockFont = ClockFaces::Font((uint8_t(clockFont) + (direction > 0 ? 1 : 3)) % 4);
+  clockFont = ClockFaces::Font((uint8_t(clockFont) + (direction > 0 ? 1 : ClockFaces::FONT_COUNT - 1)) % ClockFaces::FONT_COUNT);
   settings.putUChar("font", uint8_t(clockFont));
   setMode(DisplayMode::Clock);
   mqttEventAck("font");
@@ -472,8 +511,228 @@ void nextBrightness() {
   mqttEventAck("brightness");
 }
 
+// Calibration: show the key as soon as it is pressed; an unrecognised ladder
+// voltage is shown in millivolts so the thresholds can be adjusted.
+void showCalibration(PhysicalKey key, uint32_t mv) {
+  calibrationMv = mv;
+  if (key == PhysicalKey::None)
+    snprintf(calibrationLabel, sizeof calibrationLabel, "%lu", static_cast<unsigned long>(mv > 9999 ? 9999 : mv));
+  else
+    snprintf(calibrationLabel, sizeof calibrationLabel, "%s", calibrationName(key));
+  drawCurrent();
+}
+
+// ---- Alarms ---------------------------------------------------------------
+
+void saveAlarms() {
+  settings.putBytes("alarms", &Alarm::store, sizeof Alarm::store);
+}
+
+void loadAlarms() {
+  Alarm::Store loaded;
+  if (settings.getBytesLength("alarms") == sizeof loaded &&
+      settings.getBytes("alarms", &loaded, sizeof loaded) == sizeof loaded &&
+      loaded.version == Alarm::VERSION)
+    Alarm::store = loaded;
+}
+
+void startRinging(int8_t index, bool test) {
+  Alarm::ringing = index;
+  Alarm::testing = test;
+  Alarm::snoozed = -1;
+  Alarm::ringStartedMs = millis();
+  lastAlarmFrame = 0;
+  stage = Stage::Idle;
+  Buzzer::start(Alarm::store.entries[index].sound);
+  mqttEventAck(test ? "alarm_test" : "alarm_ring");
+  Serial.printf("alarm ring %d%s\n", index, test ? " (test)" : "");
+}
+
+void stopRinging(const char *event) {
+  if (Alarm::ringing < 0) return;
+  Alarm::ringing = -1;
+  Alarm::testing = false;
+  Buzzer::stop();
+  mqttEventAck(event);
+  lastClockMinute = -1;
+  drawCurrent();
+}
+
+void stopAlarm() {
+  Alarm::snoozed = -1;
+  stopRinging("alarm_stop");
+}
+
+void snoozeAlarm() {
+  int8_t index = Alarm::ringing;
+  if (index < 0 || Alarm::testing) { stopAlarm(); return; }
+  Alarm::snoozed = index;
+  Alarm::snoozeUntil = time(nullptr) + 60L * Alarm::store.entries[index].snoozeMin;
+  stopRinging("alarm_snooze");
+}
+
+// Draws the ringing alarm: the current time with the entry's effect.
+void drawAlarm() {
+  const Alarm::Entry &entry = Alarm::store.entries[Alarm::ringing];
+  uint32_t phase = millis() - Alarm::ringStartedMs;
+  char text[6];
+  formatClock(text);
+  ClockFaces::draw(frame, text, clockFont);
+  uint8_t level = brightness;
+  switch (Alarm::Effect(entry.effect)) {
+    case Alarm::Effect::Flash:
+      if ((phase / 400) % 2) frame.clear();
+      break;
+    case Alarm::Effect::Invert:
+      if ((phase / 400) % 2)
+        for (int y = 0; y < IkeaMatrix::HEIGHT; ++y)
+          for (int x = 0; x < IkeaMatrix::WIDTH; ++x)
+            frame.drawPixel(x, y, !ClockFaces::get(frame, x, y));
+      break;
+    case Alarm::Effect::Pulse: {
+      uint32_t step = (phase / 90) % 14;
+      level = uint8_t(step < 7 ? step + 1 : 14 - step);
+      break;
+    }
+    default:
+      break;
+  }
+  BasicDisplay::show(frame, level);
+}
+
+// "SET" blinks while a browser waits for approval, then "OK". Returns true
+// while it owns the display.
+bool tickPairPrompt() {
+  bool ok = pairOkUntil && int32_t(pairOkUntil - millis()) > 0;
+  bool prompt = pairPromptActive();
+  if (!ok && !prompt) {
+    pairOkUntil = 0;
+    if (pairShown) { pairShown = false; lastClockMinute = -1; drawCurrent(); }
+    return false;
+  }
+  pairShown = true;
+  if (ok) PixelText::draw(frame, "OK");
+  else if ((millis() / 500) % 2 == 0) PixelText::draw(frame, "SET");
+  else frame.clear();
+  BasicDisplay::show(frame, brightness);
+  return true;
+}
+
+// Called from loop(). Returns true while an alarm owns the display.
+bool tickAlarm() {
+  if (timeValid()) {
+    time_t now = time(nullptr);
+    long minute = long(now / 60);
+    if (minute != alarmLastMinute) {
+      alarmLastMinute = minute;
+      struct tm local;
+      localtime_r(&now, &local);
+      for (uint8_t i = 0; i < Alarm::COUNT && Alarm::ringing < 0; ++i) {
+        Alarm::Entry &entry = Alarm::store.entries[i];
+        if (!Alarm::due(entry, local)) continue;
+        if (entry.days == 0) { entry.enabled = 0; saveAlarms(); }
+        startRinging(int8_t(i), false);
+      }
+    }
+    if (Alarm::ringing < 0 && Alarm::snoozed >= 0 && now >= Alarm::snoozeUntil)
+      startRinging(Alarm::snoozed, false);
+  }
+  if (Alarm::ringing < 0) return false;
+  const Alarm::Entry &entry = Alarm::store.entries[Alarm::ringing];
+  uint32_t limit = Alarm::testing ? 10000UL : 60000UL * entry.ringMin;
+  if (millis() - Alarm::ringStartedMs >= limit) {
+    Alarm::snoozed = -1;
+    stopRinging("alarm_timeout");
+    return false;
+  }
+  Buzzer::tick();
+  if (millis() - lastAlarmFrame >= 50) {
+    lastAlarmFrame = millis();
+    drawAlarm();
+  }
+  return true;
+}
+
+// Text commands from MQTT and serial:
+//   stop | snooze | test N | on N | off N | list
+//   set N HH:MM [days] [effect] [sound] [snooze-min] [ring-min]
+// days: once, daily, weekdays, weekends or seven characters from Sunday, e.g. -MTWTF-.
+String alarmCommand(const String &line) {
+  char buffer[96];
+  line.substring(0, sizeof buffer - 1).toCharArray(buffer, sizeof buffer);
+  char *words[9];
+  int count = 0;
+  for (char *word = strtok(buffer, " \t"); word && count < 9; word = strtok(nullptr, " \t"))
+    words[count++] = word;
+  if (!count) return "error";
+  String verb = words[0];
+  if (verb == "stop") { stopAlarm(); return "ok"; }
+  if (verb == "snooze") { snoozeAlarm(); return "ok"; }
+  if (verb == "list") {
+    String out;
+    for (uint8_t i = 0; i < Alarm::COUNT; ++i) { if (i) out += "\n"; out += Alarm::describe(i); }
+    return out;
+  }
+  if (count < 2) return "error";
+  char *end = nullptr;
+  long index = strtol(words[1], &end, 10);
+  if (end == words[1] || *end || index < 0 || index >= Alarm::COUNT) return "error: index";
+  Alarm::Entry &entry = Alarm::store.entries[index];
+  if (verb == "test") { startRinging(int8_t(index), true); return "ok"; }
+  if (verb == "on" || verb == "off") {
+    entry.enabled = verb == "on";
+    saveAlarms();
+    return Alarm::describe(uint8_t(index));
+  }
+  if (verb != "set" || count < 3) return "error";
+  Alarm::Entry next = entry;
+  if (!Alarm::parseTime(words[2], next.hour, next.minute)) return "error: time";
+  if (count > 3 && !Alarm::parseDays(words[3], next.days)) return "error: days";
+  if (count > 4 && !Alarm::parseEffect(words[4], next.effect)) return "error: effect";
+  if (count > 5 && !Alarm::parseSound(words[5], next.sound)) return "error: sound";
+  if (count > 6) {
+    long v = strtol(words[6], &end, 10);
+    if (*end || v < 1 || v > 30) return "error: snooze";
+    next.snoozeMin = uint8_t(v);
+  }
+  if (count > 7) {
+    long v = strtol(words[7], &end, 10);
+    if (*end || v < 1 || v > 60) return "error: ring";
+    next.ringMin = uint8_t(v);
+  }
+  next.enabled = 1;
+  entry = next;
+  saveAlarms();
+  return Alarm::describe(uint8_t(index));
+}
+
+String alarmStateJson() {
+  String result = "{\"ringing\":" + String(Alarm::ringing);
+  result += ",\"testing\":";
+  result += Alarm::testing ? "true" : "false";
+  result += ",\"snoozed\":" + String(Alarm::snoozed);
+  long left = Alarm::snoozed >= 0 ? long(Alarm::snoozeUntil - time(nullptr)) : 0;
+  result += ",\"snooze_s\":" + String(left > 0 ? left : 0);
+  result += ",\"buzzer\":";
+  result += Buzzer::AVAILABLE ? "true" : "false";
+  result += "}";
+  return result;
+}
+
 void buttonAction(PhysicalKey key) {
   if (key == PhysicalKey::None) return;
+  if (Alarm::ringing >= 0) {
+    if (key == PhysicalKey::Snooze) snoozeAlarm();
+    else stopAlarm();
+    return;
+  }
+  if (key == PhysicalKey::Set && pairPromptActive()) {
+    pairPromptUntil = 0;
+    pairApprovedUntil = millis() + 30000;
+    pairOkUntil = millis() + 1500;
+    webUnlockedUntil = millis() + 60000;
+    return;
+  }
   if (mode == DisplayMode::Calibrate) {
     snprintf(calibrationLabel, sizeof calibrationLabel, "%s", calibrationName(key));
     drawCurrent();
@@ -570,6 +829,7 @@ esp_err_t mqttEvent(esp_mqtt_event_handle_t event) {
       esp_mqtt_client_subscribe(event->client, TOPIC_FONT, 1);
       esp_mqtt_client_subscribe(event->client, TOPIC_EFFECT, 1);
       esp_mqtt_client_subscribe(event->client, TOPIC_PREVIEW, 1);
+      esp_mqtt_client_subscribe(event->client, TOPIC_ALARM, 1);
       if (esp_mqtt_client_publish(event->client, TOPIC_STATUS, "online", 0, 1, 1) >= 0)
         lastStatusPublish = millis();
       else
@@ -606,6 +866,12 @@ esp_err_t mqttEvent(esp_mqtt_event_handle_t event) {
       } else if (topicIs(event, TOPIC_PREVIEW) && event->data_len == 5 &&
                  memcmp(event->data, "clock", 5) == 0) {
         command.kind = 6;
+      } else if (topicIs(event, TOPIC_ALARM) && event->data_len > 0 &&
+                 event->data_len <= 95) {
+        command.kind = 7;
+        command.length = event->data_len;
+        memcpy(command.text, event->data, event->data_len);
+        command.text[event->data_len] = '\0';
       }
       if (command.kind) xQueueOverwrite(mqttCommands, &command);
       break;
@@ -651,7 +917,7 @@ String webSettingsJson() {
   char dateText[6];
   formatClock(clockText);
   formatDate(dateText);
-  String result = "{\"version\":\"1.25\",\"clock\":\"";
+  String result = "{\"version\":\"1.28\",\"clock\":\"";
   result += clockText;
   result += "\",\"date\":\"";
   result += dateText;
@@ -666,6 +932,9 @@ String webSettingsJson() {
   result += IkeaMatrix::invertPixels ? "true" : "false";
   result += ",\"unlocked\":";
   result += webUnlocked() ? "true" : "false";
+  result += ",\"pairing\":\"";
+  result += pairPromptActive() ? "prompt" : (pairApprovedUntil && int32_t(pairApprovedUntil - millis()) > 0) ? "approved" : "idle";
+  result += "\"";
   result += ",\"remaining_s\":" + String(webUnlocked() ? (webUnlockedUntil - millis() + 999) / 1000 : 0);
   result += ",\"button_map\":{";
   for (uint8_t value = 1; value <= 8; ++value) {
@@ -683,6 +952,55 @@ String webSettingsJson() {
   return result;
 }
 
+String weatherJson() {
+  Weather::Data w = Weather::snapshot();
+  String result = "{\"configured\":";
+  result += (!weatherLat.isEmpty() && !weatherLon.isEmpty()) ? "true" : "false";
+  result += ",\"busy\":";
+  result += Weather::busy ? "true" : "false";
+  result += ",\"valid\":";
+  result += w.valid ? "true" : "false";
+  if (w.valid) {
+    result += ",\"temp\":" + String(w.temp, 1);
+    result += ",\"max\":" + String(w.tmax, 1);
+    result += ",\"min\":" + String(w.tmin, 1);
+    result += ",\"humidity\":" + String(w.humidity);
+    result += ",\"code\":" + String(w.code);
+    result += ",\"condition\":\"";
+    result += Weather::condition(w.code);
+    result += "\",\"age_s\":" + String((millis() - w.fetchedAt) / 1000);
+  }
+  result += ",\"error\":\"";
+  result += w.error;
+  result += "\"}";
+  return result;
+}
+
+void requestWeather() {
+  nextWeatherFetch = millis();
+}
+
+// Called from loop(): start scheduled fetches and apply finished ones.
+void pollWeather(bool connected) {
+  if (Weather::finished) {
+    Weather::finished = false;
+    Weather::Data w = Weather::snapshot();
+    nextWeatherFetch = millis() + (w.error[0] ? WEATHER_RETRY_MS : WEATHER_INTERVAL_MS);
+    if (w.valid) {
+      snprintf(Apps::Sky::reading, sizeof Apps::Sky::reading, "%dC", int(lroundf(w.temp)));
+      if (mode == DisplayMode::Sky) Apps::Sky::parse(Weather::condition(w.code));
+    }
+    Serial.printf("weather status=%d error=%s temp=%.1f code=%d\n", w.httpStatus,
+                  w.error[0] ? w.error : "-", w.temp, w.code);
+  }
+  if (!connected || Weather::busy || weatherLat.isEmpty() || weatherLon.isEmpty()) return;
+  if (int32_t(millis() - nextWeatherFetch) < 0) return;
+  if (Weather::start(weatherLat, weatherLon))
+    nextWeatherFetch = millis() + WEATHER_INTERVAL_MS;
+  else
+    nextWeatherFetch = millis() + WEATHER_RETRY_MS;
+}
+
 bool parseCoordinate(const String &text, float limit, String &normalised) {
   if (text.isEmpty() || text.length() > 16) return false;
   char *end = nullptr;
@@ -693,7 +1011,57 @@ bool parseCoordinate(const String &text, float limit, String &normalised) {
   return true;
 }
 
+// Empty lat and lon clear the location. Used by the web UI and serial.
+bool setWeatherLocation(const String &lat, const String &lon) {
+  String nextLat, nextLon;
+  if (!(lat.isEmpty() && lon.isEmpty()) &&
+      (!parseCoordinate(lat, 90.0f, nextLat) || !parseCoordinate(lon, 180.0f, nextLon)))
+    return false;
+  weatherLat = nextLat;
+  weatherLon = nextLon;
+  settings.putString("weather_lat", weatherLat);
+  settings.putString("weather_lon", weatherLon);
+  if (weatherLat.isEmpty()) {
+    Weather::clear();
+    Apps::Sky::reading[0] = '\0';
+  } else {
+    requestWeather();
+  }
+  return true;
+}
+
+bool keyPaired(const String &key) {
+  if (key.length() != 32) return false;
+  int from = 0;
+  while (from < int(pairKeys.length())) {
+    int comma = pairKeys.indexOf(',', from);
+    if (comma < 0) comma = pairKeys.length();
+    if (pairKeys.substring(from, comma) == key) return true;
+    from = comma + 1;
+  }
+  return false;
+}
+
+String addPairKey() {
+  char key[33];
+  snprintf(key, sizeof key, "%08lx%08lx%08lx%08lx", (unsigned long)esp_random(),
+           (unsigned long)esp_random(), (unsigned long)esp_random(), (unsigned long)esp_random());
+  // Keep the three most recent keys plus the new one.
+  String kept;
+  int count = 0;
+  for (int end = pairKeys.length(); end > 0 && count < 3;) {
+    int start = pairKeys.lastIndexOf(',', end - 1) + 1;
+    String one = pairKeys.substring(start, end);
+    if (one.length() == 32) { kept = kept.length() ? one + "," + kept : one; ++count; }
+    end = start - 1;
+  }
+  pairKeys = kept.length() ? kept + "," + key : String(key);
+  settings.putString("pair_keys", pairKeys);
+  return String(key);
+}
+
 bool permitWebChange() {
+  if (keyPaired(web.arg("key"))) return true;
   if (!webUnlocked() || web.arg("token") != webToken) {
     web.send(423, "application/json", "{\"error\":\"背面のSETボタンを押してください\"}");
     return false;
@@ -716,7 +1084,7 @@ void startWebStatus() {
     char dateText[6];
     formatClock(clockText);
     formatDate(dateText);
-    String result = "{\"version\":\"1.25\",\"clock\":\"";
+    String result = "{\"version\":\"1.28\",\"clock\":\"";
     result += clockText;
     result += "\",\"date\":\"";
     result += dateText;
@@ -771,7 +1139,10 @@ void startWebStatus() {
     result += Apps::Countdown::finished ? "true" : "false";
     result += ",\"sky_condition\":\"";
     result += Apps::Sky::name();
-    result += "\"";
+    result += "\",\"calibration_mv\":" + String(calibrationMv);
+    result += ",\"weather\":" + weatherJson();
+    result += ",\"alarm\":" + alarmStateJson();
+    result += ",\"room\":" + Climate::json();
     result += "}";
     web.sendHeader("Cache-Control", "no-store");
     web.send(200, "application/json", result);
@@ -823,21 +1194,132 @@ void startWebStatus() {
   });
   web.on("/api/weather-config", HTTP_POST, []() {
     if (!permitWebChange()) return;
-    String lat = web.arg("lat"), lon = web.arg("lon");
-    String nextLat, nextLon;
-    if (lat.isEmpty() && lon.isEmpty()) {
-      nextLat = "";
-      nextLon = "";
-    } else if (!parseCoordinate(lat, 90.0f, nextLat) ||
-               !parseCoordinate(lon, 180.0f, nextLon)) {
+    if (!setWeatherLocation(web.arg("lat"), web.arg("lon"))) {
       web.send(400, "application/json", "{\"error\":\"Invalid coordinates\"}");
       return;
     }
-    weatherLat = nextLat;
-    weatherLon = nextLon;
-    settings.putString("weather_lat", weatherLat);
-    settings.putString("weather_lon", weatherLon);
     web.send(200, "application/json", webSettingsJson());
+  });
+  web.on("/api/pair-request", HTTP_POST, []() {
+    if (!permitWebPreview()) return;
+    String nonce = web.arg("nonce");
+    if (nonce.length() < 8 || nonce.length() > 40) {
+      web.send(400, "application/json", "{\"error\":\"nonce\"}");
+      return;
+    }
+    pairNonce = nonce;
+    pairApprovedUntil = 0;
+    pairPromptUntil = millis() + 60000;
+    web.send(200, "application/json", "{\"ok\":true}");
+  });
+  web.on("/api/pair", HTTP_POST, []() {
+    if (!permitWebPreview()) return;
+    bool approved = pairApprovedUntil && int32_t(pairApprovedUntil - millis()) > 0;
+    if (!approved || pairNonce.isEmpty() || web.arg("nonce") != pairNonce) {
+      web.send(409, "application/json", pairPromptActive() ? "{\"pending\":true}" : "{\"pending\":false}");
+      return;
+    }
+    pairApprovedUntil = 0;
+    pairNonce = "";
+    web.send(200, "application/json", "{\"key\":\"" + addPairKey() + "\"}");
+  });
+  web.on("/api/paired", HTTP_POST, []() {
+    web.send(200, "application/json", keyPaired(web.arg("key")) ? "{\"paired\":true}" : "{\"paired\":false}");
+  });
+  web.on("/api/style", HTTP_POST, []() {
+    if (!permitWebChange()) return;
+    ClockFaces::Font font = clockFont;
+    ClockFaces::Effect effect = clockEffect;
+    String b = web.arg("brightness"), inv = web.arg("invert");
+    if ((web.hasArg("font") && !ClockFaces::parseFont(web.arg("font").c_str(), font)) ||
+        (web.hasArg("effect") && !ClockFaces::parseEffect(web.arg("effect").c_str(), effect)) ||
+        (web.hasArg("brightness") && (b.length() != 1 || b[0] < '0' || b[0] > '7')) ||
+        (web.hasArg("invert") && inv != "0" && inv != "1")) {
+      web.send(400, "application/json", "{\"error\":\"style\"}");
+      return;
+    }
+    if (font != clockFont) { clockFont = font; settings.putUChar("font", uint8_t(clockFont)); }
+    if (effect != clockEffect) { clockEffect = effect; settings.putUChar("effect", uint8_t(clockEffect)); }
+    if (web.hasArg("brightness") && uint8_t(b[0] - '0') != brightness) {
+      brightness = uint8_t(b[0] - '0');
+      settings.putUChar("brightness", brightness);
+    }
+    if (web.hasArg("invert") && (inv == "1") != IkeaMatrix::invertPixels) {
+      IkeaMatrix::invertPixels = inv == "1";
+      settings.putBool("invert", IkeaMatrix::invertPixels);
+    }
+    clockTransitionActive = false;
+    if (stage == Stage::Idle) drawCurrent();
+    web.send(200, "application/json", webSettingsJson());
+  });
+  web.on("/api/alarms", HTTP_GET, []() {
+    String result = "{\"alarms\":[";
+    for (uint8_t i = 0; i < Alarm::COUNT; ++i) {
+      if (i) result += ",";
+      result += Alarm::json(i);
+    }
+    result += "],\"state\":" + alarmStateJson() + "}";
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(200, "application/json", result);
+  });
+  web.on("/api/alarm", HTTP_POST, []() {
+    if (!permitWebChange()) return;
+    String index = web.arg("index");
+    String reply = alarmCommand("set " + index + " " + web.arg("time") + " " + web.arg("days") +
+                                " " + web.arg("effect") + " " + web.arg("sound") + " " +
+                                web.arg("snooze") + " " + web.arg("ring"));
+    if (!reply.startsWith("error"))
+      reply = alarmCommand((web.arg("enabled") == "1" ? "on " : "off ") + index);
+    if (reply.startsWith("error")) {
+      web.send(400, "application/json", "{\"error\":\"" + reply + "\"}");
+      return;
+    }
+    web.send(200, "application/json", "{\"ok\":true}");
+  });
+  web.on("/api/alarm-action", HTTP_POST, []() {
+    if (!permitWebPreview()) return;
+    String action = web.arg("action");
+    String reply = action == "test" ? alarmCommand("test " + web.arg("index"))
+                 : action == "stop" || action == "snooze" ? alarmCommand(action)
+                 : String("error");
+    if (reply.startsWith("error")) {
+      web.send(400, "application/json", "{\"error\":\"" + reply + "\"}");
+      return;
+    }
+    web.send(200, "application/json", alarmStateJson());
+  });
+  web.on("/api/weather", HTTP_GET, []() {
+    web.sendHeader("Cache-Control", "no-store");
+    web.send(200, "application/json", weatherJson());
+  });
+  web.on("/api/weather-refresh", HTTP_POST, []() {
+    if (!permitWebPreview()) return;
+    requestWeather();
+    web.send(200, "application/json", "{\"ok\":true}");
+  });
+  // Sample "12:34" in every clock font, drawn by the firmware itself, so the
+  // web UI's font buttons always match what the LEDs show.
+  web.on("/api/fonts", HTTP_GET, []() {
+    static const char sample[6] = "12:34";
+    String result;
+    result.reserve(ClockFaces::FONT_COUNT * 400 + 40);
+    result = "{\"text\":\"12:34\",\"fonts\":{";
+    for (uint8_t index = 0; index < ClockFaces::FONT_COUNT; ++index) {
+      ClockFaces::Font font = ClockFaces::Font(index);
+      IkeaMatrix::Frame sampleFrame;
+      ClockFaces::draw(sampleFrame, sample, font);
+      if (index) result += ",";
+      result += "\"";
+      result += ClockFaces::name(font);
+      result += "\":\"";
+      for (int y = 0; y < IkeaMatrix::HEIGHT; ++y)
+        for (int x = 0; x < IkeaMatrix::WIDTH; ++x)
+          result += ClockFaces::get(sampleFrame, x, y) ? '1' : '0';
+      result += "\"";
+    }
+    result += "}}";
+    web.sendHeader("Cache-Control", "max-age=60");
+    web.send(200, "application/json", result);
   });
   web.on("/api/frame", HTTP_GET, []() {
     String result;
@@ -1061,6 +1543,7 @@ void pollButtons() {
       backPressedMv = back;
       activeBackKey = decodeButton(false, back);
       ++backPressCount;
+      if (mode == DisplayMode::Calibrate) showCalibration(activeBackKey, back);
     }
   } else if (back > BUTTON_RELEASED_MV) {
     backPressSamples = 0;
@@ -1080,6 +1563,7 @@ void pollButtons() {
       topPressedMv = top;
       activeTopKey = decodeButton(true, top);
       ++topPressCount;
+      if (mode == DisplayMode::Calibrate) showCalibration(activeTopKey, top);
     }
   } else if (top > BUTTON_RELEASED_MV) {
     topPressSamples = 0;
@@ -1089,7 +1573,7 @@ void pollButtons() {
       if (!topLongDone) buttonAction(activeTopKey);
     }
   }
-  if (topHeld && !topLongDone && now - topPressedAt >= BUTTON_LONG_MS) {
+  if (topHeld && !topLongDone && Alarm::ringing < 0 && now - topPressedAt >= BUTTON_LONG_MS) {
     if (activeTopKey == PhysicalKey::Mode) {
       topLongDone = true;
       setMode(DisplayMode::Clock);
@@ -1143,14 +1627,14 @@ void startOta() {
     Serial.printf("OTA error=%u\n", unsigned(error));
   });
   ArduinoOTA.begin();
-  MDNS.addServiceTxt("arduino", "tcp", "version", "1.25");
+  MDNS.addServiceTxt("arduino", "tcp", "version", "1.28");
   otaStarted = true;
   Serial.print("OTA ready at ");
   Serial.println(WiFi.localIP());
 }
 
 void printStatus() {
-  Serial.printf("status version=1.25 wifi=%u ota=%u trial=%u ip=%s rssi=%ld mode=%s font=%s effect=%s brightness=%u show=%u time=%u mqtt=%u errors=%lu\n",
+  Serial.printf("status version=1.28 wifi=%u ota=%u trial=%u ip=%s rssi=%ld mode=%s font=%s effect=%s brightness=%u show=%u time=%u mqtt=%u errors=%lu\n",
                 WiFi.status() == WL_CONNECTED, otaStarted,
                 otaTrial,
                 WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "-",
@@ -1226,6 +1710,41 @@ void command(const String &line) {
   if (line == "status") { printStatus(); return; }
   if (line == "wifi-scan") { scanConfiguredWifi(); return; }
   if (line == "buttons") { printButtons(); return; }
+  if (line == "climate") {
+    Serial.println(Climate::json());
+    Serial.println(Climate::lastRaw.isEmpty() ? "no frame yet" : Climate::lastRaw);
+    Climate::readNow();
+    return;
+  }
+  if (line == "beep" || line.startsWith("beep ")) {
+    int sound = line.length() > 5 ? line.substring(5).toInt() : 1;
+    if (!Buzzer::AVAILABLE) { Serial.println("no buzzer pin"); return; }
+    Buzzer::start(uint8_t(constrain(sound, 1, 3)));
+    beepUntil = millis() + 3000;
+    Serial.println("beep 3 s");
+    return;
+  }
+  if (line == "weather") { Serial.println(weatherJson()); requestWeather(); return; }
+  if (line.startsWith("press ")) {
+    PhysicalKey key = keyFromName(line.substring(6));
+    if (key == PhysicalKey::None) { Serial.println("press: snooze|brightness|mode|bell|up|down|set|alarm"); return; }
+    buttonAction(key);
+    Serial.printf("pressed %s\n", keyName(key));
+    return;
+  }
+  if (line == "unpair") { pairKeys = ""; settings.remove("pair_keys"); Serial.println("all browsers unpaired"); return; }
+  if (line.startsWith("alarm ")) { Serial.println(alarmCommand(line.substring(6))); return; }
+  if (line == "weather-loc" || line.startsWith("weather-loc ")) {
+    String args = line.length() > 12 ? line.substring(12) : String();
+    args.trim();
+    int space = args.indexOf(' ');
+    String lat = space < 0 ? args : args.substring(0, space);
+    String lon = space < 0 ? String() : args.substring(space + 1);
+    lon.trim();
+    Serial.println(setWeatherLocation(lat, lon) ? (weatherLat.isEmpty() ? "weather location cleared" : "weather location saved")
+                                                : "weather-loc format: weather-loc LAT LON (no arguments clears)");
+    return;
+  }
   if (line == "reboot") { ESP.restart(); return; }
   if (line.startsWith("font ") && selectFont(line.c_str() + 5)) return;
   if (line.startsWith("effect ") && selectEffect(line.c_str() + 7)) return;
@@ -1247,7 +1766,7 @@ void command(const String &line) {
 void setup() {
   Serial.begin(115200);
   delay(1000);
-  Serial.println("KORTLINJE_C3_OTA v1.25");
+  Serial.println("KORTLINJE_C3_OTA v1.28");
   WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
     Serial.printf("Wi-Fi disconnected reason=%u\n",
                   unsigned(info.wifi_sta_disconnected.reason));
@@ -1264,6 +1783,8 @@ void setup() {
   otaPassword = settings.getString("ota_key", "");
   weatherLat = settings.getString("weather_lat", "");
   weatherLon = settings.getString("weather_lon", "");
+  loadAlarms();
+  pairKeys = settings.getString("pair_keys", "");
   for (uint8_t index = 1; index <= 8; ++index) {
     String settingKey = "btn" + String(index);
     buttonModes[index] = settings.getString(settingKey.c_str(), "");
@@ -1276,7 +1797,7 @@ void setup() {
   uint8_t storedEffect = settings.getUChar("effect", 0);
   uint8_t storedBrightness = settings.getUChar("brightness", 7);
   String savedMode = settings.getString("mode", "clock");
-  clockFont = ClockFaces::Font(storedFont < 4 ? storedFont : 0);
+  clockFont = ClockFaces::Font(storedFont < ClockFaces::FONT_COUNT ? storedFont : 0);
   clockEffect = ClockFaces::Effect(storedEffect < 4 ? storedEffect : 0);
   brightness = storedBrightness <= 7 ? storedBrightness : 7;
   IkeaMatrix::invertPixels = settings.getBool("invert", false);
@@ -1290,10 +1811,10 @@ void setup() {
   IkeaMatrix::rotate180 = true;
   mqttCommands = xQueueCreate(1, sizeof(MqttCommand));
   BasicDisplay::begin();
-  if (savedMode == "clock" || savedMode == "date" || savedMode == "seconds" ||
-      savedMode == "calendar" || savedMode == "life" ||
-      savedMode == "snow" || savedMode == "rain" || savedMode == "dither")
-    selectMode(savedMode.c_str());
+  Climate::begin();
+  savedModeName = savedMode;
+  DisplayMode restored;
+  if (parseMode(savedMode.c_str(), restored) && restorableMode(restored)) setMode(restored);
   else drawCurrent();
   Serial.println("display ready; commands: wifi, ota, status, buttons, reboot, clock, date, life, snow, rain, dither, snake, pong, calibrate, font, effect, brightness, preview");
   connectWifi();
@@ -1343,6 +1864,7 @@ void loop() {
       ++mqttErrors;
   }
   checkTrialBoot();
+  pollWeather(connected && timeValid());
   MqttCommand mqttCommand{};
   if (mqttCommands && xQueueReceive(mqttCommands, &mqttCommand, 0) == pdTRUE) {
     if (mqttCommand.kind == 1) startMqttText(mqttCommand.text, mqttCommand.length);
@@ -1359,8 +1881,19 @@ void loop() {
       previewClockTransition();
       mqttEventAck("preview");
     }
+    else if (mqttCommand.kind == 7) {
+      String reply = alarmCommand(mqttCommand.text);
+      mqttEventAck(reply.startsWith("error") ? "alarm_error" : "alarm");
+    }
+  }
+  Climate::tick();
+  if (beepUntil) {
+    Buzzer::tick();
+    if (int32_t(millis() - beepUntil) >= 0) { beepUntil = 0; if (Alarm::ringing < 0) Buzzer::stop(); }
   }
   pollButtons();
+  if (tickAlarm()) { delay(2); return; }
+  if (tickPairPrompt()) { delay(20); return; }
   tickShow();
   if (stage == Stage::Idle && mode == DisplayMode::Clock) {
     int minute = int(time(nullptr) / 60);

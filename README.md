@@ -6,7 +6,7 @@ The VK1640 wiring and LED routing were checked against [kobebeefg/ikea-clock-lab
 
 ## Features
 
-Time, date, seconds, calendar, patterns, games, Pomodoro, stopwatch, countdown, tempo, button calibration and configurable mode shortcuts, manual sky display, local web control (light/dark), optional MQTT over WSS, rollback-aware OTA. The web UI can store a weather location; forecast retrieval is not implemented yet.
+Time, date, seconds, calendar, patterns, games, Pomodoro, stopwatch, countdown, tempo, four alarms with snooze and display effects (web UI, MQTT and serial), button calibration and configurable mode shortcuts, live weather from Open-Meteo (no API key; shown in SKY mode and the web UI), local web control (light/dark), optional MQTT over WSS, rollback-aware OTA.
 
 ## Supported boards
 
