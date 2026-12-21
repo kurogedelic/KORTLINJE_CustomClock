@@ -2,6 +2,8 @@
 
 An ESP32-C3 controller replacement for the IKEA KORTLINJE LED clock. Keep the original enclosure, 42 × 9 LED matrix and buttons, and turn the clock into a Wi-Fi-connected, programmable desk display.
 
+<img src="docs/img/kortlinje-clock.jpg" width="600" alt="IKEA KORTLINJE clock running KORTLINJE CustomClock">
+
 <img src="docs/img/display/clock-pixel.svg" width="420" alt="Clock face preview">
 
 <img src="docs/img/modes-light.png" width="220" alt="Web UI, light theme"> <img src="docs/img/modes-dark.png" width="220" alt="Web UI, dark theme">
