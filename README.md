@@ -1,65 +1,66 @@
 # KORTLINJE CustomClock
 
-Custom firmware and web UI for the IKEA KORTLINJE clock (42×9 LED matrix, three VK1640 drivers) with an ESP32-C3 replacing the original controller.
+An ESP32-C3 controller replacement for the IKEA KORTLINJE LED clock. Keep the original enclosure, 42 × 9 LED matrix and buttons, and turn the clock into a Wi-Fi-connected, programmable desk display.
 
-<img src="docs/img/display/clock-pixel.svg" width="420" alt="Clock face">
+<img src="docs/img/display/clock-pixel.svg" width="420" alt="Clock face preview">
 
-<img src="docs/img/modes-light.png" width="200" alt="Modes"> <img src="docs/img/settings-display-light.png" width="200" alt="Display settings"> <img src="docs/img/modes-dark.png" width="200" alt="Modes, dark"> <img src="docs/img/settings-api-light.png" width="200" alt="API settings">
+<img src="docs/img/modes-light.png" width="220" alt="Web UI, light theme"> <img src="docs/img/modes-dark.png" width="220" alt="Web UI, dark theme">
 
-| | | |
+The physical modification is based on [kobebeefg's IKEA Clock Lab hardware guide](https://github.com/kobebeefg/ikea-clock-lab/blob/main/tutorial/README.md). This project provides a separate ESP32-C3 firmware implementation, display driver and web UI. The guide uses an ESP32-C6; **use this project's pin assignments for the C3.**
+
+## What it can do
+
+- NTP-synchronized clock with five fonts, transitions, date and calendar.
+- Countdown, Pomodoro, stopwatch, tap tempo, four alarms with snooze and display effects.
+- Local web control, brightness and key shortcuts.
+- Weather from [Open-Meteo](https://open-meteo.com/) (no API key).
+- Animated patterns, Game of Life, Snake and Pong.
+- Four programmable display slots, HTTP API, MQTT and event webhooks.
+- USB serial setup and rollback-aware Wi-Fi firmware updates.
+
+| Arcade clock | Calendar | Pomodoro |
 |---|---|---|
-| <img src="docs/img/display/clock-arcade.svg" width="240" alt="arcade font"> | <img src="docs/img/display/calendar.svg" width="240" alt="calendar"> | <img src="docs/img/display/pomodoro.svg" width="240" alt="pomodoro"> |
-| <img src="docs/img/display/sky.svg" width="240" alt="sky"> | <img src="docs/img/display/life.svg" width="240" alt="life"> | <img src="docs/img/display/app1.svg" width="240" alt="script slot"> |
+| <img src="docs/img/display/clock-arcade.svg" width="240" alt="Arcade clock preview"> | <img src="docs/img/display/calendar.svg" width="240" alt="Calendar preview"> | <img src="docs/img/display/pomodoro.svg" width="240" alt="Pomodoro preview"> |
+| **Weather** | **Game of Life** | **Script slot** |
+| <img src="docs/img/display/sky.svg" width="240" alt="Weather preview"> | <img src="docs/img/display/life.svg" width="240" alt="Game of Life preview"> | <img src="docs/img/display/app1.svg" width="240" alt="Script slot preview"> |
 
-More in the [user manual](docs/MANUAL.md).
+These are display previews; the web UI screenshots show the actual interface.
 
-The VK1640 wiring and LED routing were checked against [kobebeefg/ikea-clock-lab](https://github.com/kobebeefg/ikea-clock-lab). The display driver in this repository is a separate implementation.
+## Getting started
 
-## Features
+This is a soldering modification, not a firmware update for the original IKEA MCU. It requires opening the clock, isolating the stock controller's display signals by removing small SMD resistors, and wiring in an ESP32-C3 board.
 
-Time, date, seconds, calendar, patterns, games, Pomodoro, stopwatch, countdown, tempo, four alarms with snooze and display effects (web UI, MQTT and serial), button calibration and configurable mode shortcuts, live weather from Open-Meteo (no API key; shown in SKY mode and the web UI), local web control (light/dark), a script API with four app slots and the alarm/AM/PM icons ([docs/API.md](docs/API.md)), MQTT and webhook (set in the web UI), rollback-aware OTA.
+1. Choose an ESP32-C3 SuperMini or Seeed Studio XIAO ESP32-C3.
+2. Follow the [hardware and wiring guide](docs/HARDWARE.md).
+3. [Build and flash the firmware](docs/INSTALL.md) for your board.
+4. Configure Wi-Fi and use the clock through its [local web UI](docs/MANUAL.md).
 
-## Supported boards
+The firmware defaults to SuperMini. An alternative XIAO ESP32-C3 pin map is included; full hardware verification of that configuration is not documented yet.
 
-Select the board in `firmware/KORTLINJE_C3/Board.h` (or build with `-DKORTLINJE_BOARD_XIAO_C3`).
+The current scope is the display, buttons and Wi-Fi firmware. The original buzzer, indoor temperature/humidity sensor and light sensing are experimental or unverified. Battery conversion is not covered.
 
-| Signal | SuperMini (GPIO) | XIAO ESP32-C3 (GPIO / label) |
-|---|---:|---:|
-| U1 CLK / DATA | 5 / 6 | 5 / 6 (D3 / D4) |
-| U2 CLK / DATA | 7 / 10 | 7 / 10 (D5 / D10) |
-| U4 CLK / DATA | 20 / 21 | 20 / 21 (D7 / D6) |
-| Rear POWER ladder (ADC) | 0 | 3 (D1) |
-| TOP-KEY ladder (ADC) | 1 | 4 (D2) |
+## Documentation
 
-The XIAO assignment is not yet verified on hardware.
+| Guide | Contents |
+|---|---|
+| [Hardware](docs/HARDWARE.md) | Board pin maps, wiring reference, LED routing |
+| [Installation](docs/INSTALL.md) | Build, USB flash and Wi-Fi setup |
+| [User manual](docs/MANUAL.md) | Clock modes, web UI, keys and settings |
+| [API](docs/API.md) | HTTP scripts, MQTT and webhook integration |
+| [Hardware experiments](docs/HARDWARE-EXPANSION.md) | Unverified buzzer and sensor research |
 
-See [docs/MANUAL.md](docs/MANUAL.md) for usage and [docs/HARDWARE-EXPANSION.md](docs/HARDWARE-EXPANSION.md) for the buzzer and sensor plan.
+## Development
 
-## Install a release binary
+- `firmware/KORTLINJE_C3/`: Arduino firmware and board definitions.
+- `web/index.html`: source of the embedded web UI. Open directly to preview.
+- `tools/`: build, Wi-Fi provisioning, web UI embedding and API example scripts.
+- `docs/`: user and hardware documentation.
 
-Download from Releases and verify with `SHA256SUMS.txt`.
+After changing the web UI, run `python3 tools/embed_web_ui.py` to regenerate `firmware/KORTLINJE_C3/WebUi.h`.
 
-- `*-merged.bin`: full image, first flash: `esptool.py --chip esp32c3 write_flash 0x0 KORTLINJE_C3-<board>-merged.bin`
-- `*-app.bin`: application only, for OTA or flashing at `0x10000`
+## Credits and license
 
-Provision Wi-Fi and OTA credentials over USB serial (stored in NVS). MQTT and the webhook are set in the web UI.
+- [kobebeefg/ikea-clock-lab](https://github.com/kobebeefg/ikea-clock-lab): physical modification, VK1640 wiring, LED routing and D44 reference. See the [original modification guide](https://github.com/kobebeefg/ikea-clock-lab/blob/main/tutorial/README.md).
+- Fonts: [Press Start 2P](https://github.com/google/fonts/tree/main/ofl/pressstart2p), [Tiny5 Mono](https://github.com/Gissio/font_Tiny5Mono), [Matrix Sans](https://github.com/FriedOrange/MatrixSans). The fonts retain their own SIL OFL 1.1 licenses in the firmware folder.
 
-## Build
-
-Requires Arduino-ESP32 2.0.17, ESP32-C3 4 MB board, USB CDC on boot, and the Adafruit GFX Library (with Adafruit BusIO).
-
-1. Copy `MqttPrivate.h.example` to `MqttPrivate.h` (git-ignored). Its values are only defaults; the web UI overrides them.
-2. Open `firmware/KORTLINJE_C3/KORTLINJE_C3.ino`, or run `tools/build.sh supermini|xiao` (outputs to `dist/`).
-
-## Web UI
-
-`web/index.html` is the source. Open it directly to preview. It follows the system light/dark setting. After editing, run `python3 tools/embed_web_ui.py` to regenerate `firmware/KORTLINJE_C3/WebUi.h`.
-
-## Credits
-
-- [kobebeefg/ikea-clock-lab](https://github.com/kobebeefg/ikea-clock-lab): reference for the physical VK1640 wiring, LED routing and D44 modification ([tutorial](https://github.com/kobebeefg/ikea-clock-lab/blob/main/tutorial/README.md)). See [hardware notes](docs/HARDWARE.md).
-- Fonts: [Press Start 2P](https://github.com/google/fonts/tree/main/ofl/pressstart2p), [Tiny5 Mono](https://github.com/Gissio/font_Tiny5Mono), [Matrix Sans](https://github.com/FriedOrange/MatrixSans) (SIL OFL 1.1; license files in the sketch folder)
-
-## License
-
-MIT, see `LICENSE`. Bundled fonts remain under their own OFL licenses.
+The project is licensed under the [MIT License](LICENSE). It is an independent hobby project, not affiliated with IKEA.
