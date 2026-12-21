@@ -2,6 +2,8 @@
 
 Custom firmware and web UI for the IKEA KORTLINJE clock (42×9 LED matrix, three VK1640 drivers) with an ESP32-C3 replacing the original controller.
 
+<img src="docs/img/kortlinje-clock.jpg" width="600" alt="IKEA KORTLINJE clock running KORTLINJE CustomClock">
+
 <img src="docs/img/display/clock-pixel.svg" width="420" alt="Clock face">
 
 <img src="docs/img/modes-light.png" width="200" alt="Modes"> <img src="docs/img/settings-display-light.png" width="200" alt="Display settings"> <img src="docs/img/modes-dark.png" width="200" alt="Modes, dark"> <img src="docs/img/settings-api-light.png" width="200" alt="API settings">
