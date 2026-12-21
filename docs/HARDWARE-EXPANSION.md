@@ -1,4 +1,6 @@
-# Planned hardware expansion (SuperMini)
+# Experimental hardware expansion (SuperMini)
+
+**Research notes only.** These are not part of the basic clock modification and the additional connections have not been hardware-verified. See [Hardware](HARDWARE.md) for the base build.
 
 Current connections are the three display pairs on GPIO 5/6, 7/10 and 20/21, plus the rear and top button ladders on ADC GPIO 0 and 1. The clock and SuperMini share ground. Keep only one USB power source connected.
 
@@ -6,10 +8,10 @@ Current connections are the three display pairs on GPIO 5/6, 7/10 and 20/21, plu
 
 From the [VIPnytt/Kortlinje](https://github.com/VIPnytt/Kortlinje) RP2350 mod (MIT; [wiki](https://github.com/VIPnytt/Kortlinje/wiki)) and the [RevSpace thread](https://forum.revspace.nl/t/ikea-kortlinje-klok-hacken/1129). Not yet measured on this clock.
 
-- **U3 is the stock MCU.** It drives the displays, buzzer, buttons and light input. It is removed for the mod.
+- **U3 is the stock MCU.** It drives the displays, buzzer, buttons and light input. Some replacement-controller modifications remove it; the basic display modification instead isolates the display signal lines.
 - **U6 is the environment chip.** It reads the humidity element and thermistor in the leg and sends finished values on one line. Nothing analog has to be read. If U6 is removed, temperature and humidity are gone.
 - **Leg sensor wiring**: humidity and temperature share the blue wire; humidity also has yellow, temperature black. The buzzer is on red and white. It is probably a small speaker, not a piezo.
-- **Buzzer**: driven through R31 on the main board. Any GPIO works.
+- **Buzzer**: driven through R31 on the main board. The GPIO and driver circuit need to be verified before connection.
 - **Light**: Q3/R33, a light-presence signal (`light_sense`).
 - U6 and the light circuit run from about 5 V, so their outputs need a divider before an ESP32-C3 pin, which is not 5 V tolerant.
 

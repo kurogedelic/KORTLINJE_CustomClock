@@ -4,8 +4,8 @@
 
 ## 1. First setup
 
-1. Flash the firmware (see the README).
-2. Connect the clock over USB and set Wi-Fi. Either run `tools/set_wifi.py` (needs `pyserial`; asks for the SSID and password, hides the password), or open a serial monitor at 115200 baud and send:
+1. Flash the firmware (see [Installation](INSTALL.md)).
+2. Connect the clock over USB and set Wi-Fi. Either run `tools/set_wifi.py` on macOS (needs `pyserial`; asks for the SSID and password, hides the password), or open a serial monitor at 115200 baud and send:
    - `wifi <SSID><TAB><password>`
    - `ota <password>` (12–64 characters; reboot afterwards; needed only for updates over Wi-Fi)
 3. The clock sets its time over NTP (timezone JST) and serves the web UI at `http://kortlinje-c3.local/` or its IP address (`status` prints it).
